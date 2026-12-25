@@ -58,3 +58,23 @@ their ratio. Repeat in reversed order to check sensitivity to machine load.
 The replay assumes the standard Moselle fixture with water demand and
 surface-water reinfiltration disabled. It is a daily CPU benchmark for this
 configuration, not a calibration or flood forecast validation.
+
+## Complete 31-day simulation
+
+Use the same data setup as above. Run the following commands from the PR
+checkout. The first uses the unmodified source from the PR base.
+
+```sh
+git worktree add --detach ../wflow-main 556d70a190715cfc7acd91ea2fba04fdc57617a1
+pixi run julia --startup-file=no -t1 --project=../wflow-main/Wflow Wflow/benchmark/sbm_run.jl default 3
+pixi run julia --startup-file=no -t1 --project=Wflow Wflow/benchmark/sbm_run.jl default 3
+pixi run julia --startup-file=no -t1 --project=Wflow Wflow/benchmark/sbm_run.jl analytical 3
+```
+
+The script discards a one-step warm-up. Each measured run reads the Moselle
+configuration and initializes a fresh model. The `run_s` column includes
+forcing, land processes, routing, configured NetCDF and CSV output, final
+state writing and file closure. The `total_s` column also includes initialization.
+Package loading, temporary directory cleanup and the output checksum are
+outside the timer. Compare medians across runs. The checksum covers only
+the configured scalar CSV, which can differ with analytical drainage.
