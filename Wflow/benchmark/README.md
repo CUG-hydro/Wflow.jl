@@ -1,0 +1,60 @@
+# Moselle SBM land benchmark
+
+Run from the repository root on a quiet machine. The script uses the official
+`Wflow/test/sbm_config.toml` and its DVC inputs. Keep the same Julia build,
+thread count, machine, forcing, solver, steps and repetitions across revisions.
+
+```sh
+pixi run instantiate-julia
+pixi run download-test-data
+pixi run julia --startup-file=no -t1 --project=Wflow Wflow/benchmark/sbm_land.jl 1,2,3,4,5,6,7,8 11 analytical
+```
+
+Pass a comma-separated list of one-based steps, a repetition count and a
+solver (`analytical` or `explicit`). With no arguments the script measures
+steps 2, 5, 7 and 8 with 11 repeats and analytical drainage. The example
+above measures all eight days. The package default remains explicit.
+
+The model advances once per day from the configured initial state. At each
+selected step the benchmark copies the land state after loading forcing and
+before updating hydrology. The real trajectory advances independently of
+the repeated measurements. The log includes the number of grid cells with
+positive transpiration so days with little atmospheric demand are visible.
+
+## Compare against the original analytical implementation
+
+The following commands use the same benchmark script and data for both runs.
+The older worktree needs no copy of the NetCDF files. Keep both log files to
+check the loaded package paths, simulation date and soil fingerprints.
+
+```sh
+git worktree add --detach ../wflow-before 5587f9bc13c9073da751346155c0076e62625cd3
+pixi run julia --startup-file=no -t1 --project=../wflow-before/Wflow Wflow/benchmark/sbm_land.jl 1,2,3,4,5,6,7,8 11 analytical > ../before.csv 2> ../before.log
+pixi run julia --startup-file=no -t1 --project=Wflow Wflow/benchmark/sbm_land.jl 1,2,3,4,5,6,7,8 11 analytical > ../after.csv 2> ../after.log
+grep soil_sha256 ../before.log > ../before.sha
+grep soil_sha256 ../after.log > ../after.sha
+diff -u ../before.sha ../after.sha
+awk -F, 'FNR == 1 {next} NR == FNR {a[$2]+=$3; next} {b[$2]+=$3}
+    END {for (k in a) print k, a[k], b[k], a[k]/b[k]}' ../before.csv ../after.csv
+```
+
+Each stage warms up once, then runs repeatedly on fresh copies of its input.
+Copying, spin-up, loading forcing and output are outside the timer. The CSV
+reports median and minimum elapsed milliseconds and median allocated bytes.
+Check that both runs finished and cover the same steps. The last command
+sums the per-step medians by stage and prints baseline ms, candidate ms and
+their ratio. Repeat in reversed order to check sensitivity to machine load.
+
+- `land` runs the entire land hydrology update, including interception and
+  snow. It excludes routing, water balance accounting and model output.
+- `soil` replays soil water flow using updated boundary conditions and the
+  soil state before that step. The remaining rows time individual kernels.
+  These nested timings overlap and must not be added.
+- The script checks replayed layer water, transfer, transpiration and
+  capillary flux against the soil update. The SHA-256 diagnostic covers the
+  raw bytes of all soil variable vectors after the land update. Compare it
+  on the same platform and solver. It does not check the routed hydrograph.
+
+The replay assumes the standard Moselle fixture with water demand and
+surface-water reinfiltration disabled. It is a daily CPU benchmark for this
+configuration, not a calibration or flood forecast validation.
