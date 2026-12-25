@@ -1,3 +1,14 @@
+@testitem "unit: split upstream discharge" begin
+    q = [0.125, 1.75, 4.0, 1.0e-8]
+    fraction = [0.0, 0.3, 1.0, 0.99]
+    for upstream in (Int[], [1], [3], [4, 2, 1, 3])
+        land, river = Wflow.split_upstream_flow(q, fraction, upstream)
+        @test land == Wflow.sum_at(i -> q[i] * (1.0 - fraction[i]), upstream)
+        @test river == Wflow.sum_at(i -> q[i] * fraction[i], upstream)
+        @test land + river ≈ sum(q[upstream])
+    end
+end
+
 @testitem "unit: kinematic_wave" begin
     alpha = 2.586
     dt = 600.0

@@ -1,6 +1,19 @@
 const KIN_WAVE_MIN_FLOW = 1.0e-30 # [m³ s⁻¹]
 const KIN_WAVE_MIN_FLOW_QROOT = KIN_WAVE_MIN_FLOW^0.2
 
+"""Split upstream discharge [m³ s⁻¹] into continuing flow and river inflow in one pass."""
+@inline function split_upstream_flow(q, fraction, upstream)
+    continuing = 0.0
+    diverted = 0.0
+    for source in upstream
+        flow = q[source]
+        share = fraction[source]
+        continuing += flow * (1.0 - share)
+        diverted += flow * share
+    end
+    return continuing, diverted
+end
+
 "Convert a gridded drainage direction to a directed graph. Also returns the possibly modified
 drainage direction, where invalid values are set to 5 (pit)."
 function flowgraph(ldd::AbstractVector, indices::AbstractVector, PCR_DIR::AbstractVector)

@@ -238,13 +238,9 @@ function kinwave_subsurface_update!(
                     # goes to the river (flow_fraction_to_river) and part goes to the subsurface
                     # flow reservoir (1.0 - flow_fraction_to_river) upstream nodes with a
                     # reservoir are excluded
-                    q_in[v] = sum_at(
-                        i -> q[i] * (1.0 - flow_fraction_to_river[i]),
-                        upstream_nodes[n],
-                    )
-                    to_river_cumulative[v] +=
-                        sum_at(i -> q[i] * flow_fraction_to_river[i], upstream_nodes[n]) *
-                        dt
+                    q_in[v], diverted =
+                        split_upstream_flow(q, flow_fraction_to_river, upstream_nodes[n])
+                    to_river_cumulative[v] += diverted * dt
                 else
                     q_in[v] = sum_at(i -> q[i], upstream_nodes[n])
                 end

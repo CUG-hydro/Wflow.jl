@@ -342,7 +342,6 @@ function kinwave_land_update!(
     (; surface_flow_width, flow_length, flow_fraction_to_river) = domain.parameters
 
     ns = length(order_of_subdomains)
-    qin .= 0.0
     for k in 1:ns
         threaded_foreach(eachindex(order_of_subdomains[k]); basesize = 1) do i
             m = order_of_subdomains[k][i]
@@ -351,15 +350,10 @@ function kinwave_land_update!(
                 # goes to the river (flow_fraction_to_river) and part goes to the surface
                 # flow reservoir (1.0 - flow_fraction_to_river), upstream nodes with a
                 # reservoir are excluded
-                to_river_cumulative[v] +=
-                    sum_at(i -> q[i] * flow_fraction_to_river[i], upstream_nodes[n]) * dt
-
-                if surface_flow_width[v] > 0.0
-                    qin[v] = sum_at(
-                        i -> q[i] * (1.0 - flow_fraction_to_river[i]),
-                        upstream_nodes[n],
-                    )
-                end
+                continuing, diverted =
+                    split_upstream_flow(q, flow_fraction_to_river, upstream_nodes[n])
+                to_river_cumulative[v] += diverted * dt
+                qin[v] = surface_flow_width[v] > 0.0 ? continuing : 0.0
 
                 # surface depression storage: water depth `h` up to `max_depression_depth` is
                 # retained in surface depressions (depression water depth =
