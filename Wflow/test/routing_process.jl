@@ -45,6 +45,12 @@ end
 
     @test Wflow.kw_ssf_newton_raphson(ssf, constant_term, celerity, dt, dx) ≈
         0.01090947420564454
+
+    # A negative right-hand side cannot have a positive root.
+    for initial in (0.1, Wflow.KIN_WAVE_MIN_FLOW)
+        @test Wflow.kw_ssf_newton_raphson(initial, -1.0, celerity, dt, dx) ==
+            Wflow.KIN_WAVE_MIN_FLOW
+    end
 end
 
 @testitem "kinematic wave overland flow" begin

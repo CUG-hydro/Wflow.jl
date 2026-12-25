@@ -62,12 +62,14 @@ function kw_ssf_newton_raphson(q, constant_term, celerity, dt, dx)
     df = dt_dx + celerity_inv
     while true
         f = dt_dx * q + celerity_inv * q - constant_term
+        previous = q
         q -= (f / df)
         if isnan(q)
             q = 0.0
         end
         q = max(q, KIN_WAVE_MIN_FLOW)
-        if (abs(f) <= epsilon) || (count >= max_iters)
+        # A clamped or rounded fixed point repeats exactly, even with a large residual.
+        if q == previous || abs(f) <= epsilon || count >= max_iters
             break
         end
         count += 1
