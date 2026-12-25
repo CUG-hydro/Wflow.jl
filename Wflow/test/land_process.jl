@@ -250,8 +250,18 @@ end
     # Case usd > 0
     usd = 0.043500000000000004
     usd_new, sum_ast = Wflow.unsatzone_flow_layer(usd, kv_z, l_sat, c, dt)
-    usd_new = 0.04349983744545384
-    sum_ast = 1.6255454615829024e-7
+    @test usd_new ≈ 0.04349983744545384
+    @test sum_ast * dt ≈ 1.6255454615829024e-7
+
+    for seconds in (3600.0, 86400.0)
+        for depth in (1.0e-4, 2.0e-4)
+            rate = depth / seconds
+            @test Wflow.unsatzone_flow_layer(l_sat, rate, l_sat, c, seconds) ==
+                (l_sat - rate * seconds, rate)
+            @test Wflow.unsatzone_flow_layer(2 * l_sat, rate, l_sat, c, seconds) ==
+                (2 * l_sat - rate * seconds, rate)
+        end
+    end
 
     # Case usd == 0
     usd = 0
