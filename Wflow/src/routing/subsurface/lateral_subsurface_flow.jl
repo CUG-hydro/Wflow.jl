@@ -261,15 +261,24 @@ function kinwave_subsurface_update!(
                     soil_model,
                     v,
                 )
-                q_in_cumulative[v] += q_in[v] * dt
-                q_cumulative[v] += q[v] * dt
                 exfiltwater_cumulative[v] += _exfiltwater * dt
                 q_net_cumulative[v] += netflux * area[v] * dt
-                head[v] = top[v] - water_table_depth[v]
-                storage[v] =
-                    specific_yield[v] * (soil_thickness[v] - water_table_depth[v]) * area[v]
             end
         end
+    end
+    # These diagnostics do not feed downstream cells. Stream them in storage
+    # order once the topological sweep has completed.
+    cells = eachindex(
+        q, q_in, q_in_cumulative, q_cumulative, head, top, water_table_depth,
+        storage, specific_yield, soil_thickness, area,
+    )
+    @inbounds @simd for cell_idx in cells
+        q_in_cumulative[cell_idx] += q_in[cell_idx] * dt
+        q_cumulative[cell_idx] += q[cell_idx] * dt
+        head[cell_idx] = top[cell_idx] - water_table_depth[cell_idx]
+        storage[cell_idx] =
+            specific_yield[cell_idx] *
+            (soil_thickness[cell_idx] - water_table_depth[cell_idx]) * area[cell_idx]
     end
     return nothing
 end
