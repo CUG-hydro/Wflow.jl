@@ -272,6 +272,37 @@ end
     @test soil_model.variables.actual_evaporation_saturated_zone[1] ≈ 0.0
     @test soil_model.variables.drainable_water_depth[1] ≈ 0.07240310797113221
     @test soil_model.variables.transpiration[1] ≈ 5.965093586654767e-10
+
+    # Clear fluxes from the previous step while keeping both stores unchanged.
+    v = soil_model.variables
+    storage = v.unsaturated_layer_depth[1]
+    drainable = v.drainable_water_depth[1]
+    v.h3[1] = -4.0
+    v.actual_evaporation_saturated_zone[1] = 1.0e-8
+    soil_model.boundary_conditions.potential_transpiration[1] = 0.0
+    Wflow.transpiration!(soil_model, dt)
+    @test v.h3[1] == -10.0
+    @test iszero(v.actual_evaporation_unsaturated_store[1])
+    @test iszero(v.actual_evaporation_saturated_zone[1])
+    @test iszero(v.transpiration[1])
+    @test v.unsaturated_layer_depth[1] == storage
+    @test v.drainable_water_depth[1] == drainable
+
+    # Roundoff after evaporation can leave a small negative store at zero demand.
+    residual = -2.0^-115
+    v.unsaturated_layer_depth[1] = Base.setindex(storage, residual, 1)
+    Wflow.transpiration!(soil_model, dt)
+    @test v.actual_evaporation_unsaturated_store[1] == residual / dt
+    @test v.unsaturated_layer_depth[1][1] == residual - (residual / dt) * dt
+    v.unsaturated_layer_depth[1] = storage
+    v.drainable_water_depth[1] = drainable
+
+    # Zero root fraction in a wet layer leaves its water available for later steps.
+    soil_model.parameters.rootfraction[1] = SVector(1.0, 0.0, 0.0, 0.0)
+    soil_model.boundary_conditions.potential_transpiration[1] = 5.0e-9
+    Wflow.transpiration!(soil_model, dt)
+    @test v.unsaturated_layer_depth[1][1] < storage[1]
+    @test v.unsaturated_layer_depth[1][2] == storage[2]
 end
 
 @testitem "unit: capillary_flux!" begin

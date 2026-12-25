@@ -949,6 +949,17 @@ function transpiration!(soil_model::SbmSoilModel, dt::Float64)
     threaded_foreach(1:n; basesize = 250) do i
         v.h3[i] = feddes_h3(p.h3_high[i], p.h3_low[i], potential_transpiration[i])
 
+        # Evaporation can leave tiny negative stores. Preserve the normal uptake
+        # limits in that case, even when atmospheric demand is zero.
+        storage = v.unsaturated_layer_depth[i]
+        if iszero(potential_transpiration[i]) && v.drainable_water_depth[i] >= 0.0 &&
+                all(>=(0.0), storage)
+            v.actual_evaporation_unsaturated_store[i] = 0.0
+            v.actual_evaporation_saturated_zone[i] = 0.0
+            v.transpiration[i] = 0.0
+            return nothing
+        end
+
         # compute sum of root fraction in unsaturated soil layers and adapt root fraction
         # lowest unsaturated soil layer if water table depth intersects the unsaturated root
         # zone
@@ -986,8 +997,12 @@ function transpiration!(soil_model::SbmSoilModel, dt::Float64)
             rootfraction_unsat_scaled =
                 rooting_depth[i] > 0.0 ?
                 max((1.0 / sum_rootfraction_unsat), 1.0) * rootfraction_unsat : 0.0
+            # A layer without roots cannot contribute to uptake at any water potential.
+            if iszero(rootfraction_unsat_scaled) && storage[k] >= 0.0
+                continue
+            end
             volumetric_water_content = max(
-                v.unsaturated_layer_depth[i][k] / v.unsaturated_layer_thickness[i][k],
+                storage[k] / v.unsaturated_layer_thickness[i][k],
                 1.0e-7,
             )
             head = head_brooks_corey(
@@ -1013,15 +1028,14 @@ function transpiration!(soil_model::SbmSoilModel, dt::Float64)
                         v.unsaturated_layer_thickness[i][k],
                 ),
             )
-            maxextr = v.unsaturated_layer_depth[i][k] * availcap / dt
+            maxextr = storage[k] * availcap / dt
             actevapustore_layer =
                 min(alpha * rootfraction_unsat_scaled * potential_transpiration[i], maxextr)
-            unsaturated_layer_depth =
-                v.unsaturated_layer_depth[i][k] - actevapustore_layer * dt
+            unsaturated_layer_depth = storage[k] - actevapustore_layer * dt
             actevapustore += actevapustore_layer
-            v.unsaturated_layer_depth[i] =
-                setindex(v.unsaturated_layer_depth[i], unsaturated_layer_depth, k)
+            storage = setindex(storage, unsaturated_layer_depth, k)
         end
+        v.unsaturated_layer_depth[i] = storage
 
         # transpiration from saturated store
         wetroots = scurve(
