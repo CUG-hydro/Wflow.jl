@@ -104,6 +104,40 @@ function unsatzone_flow_layer(
 end
 
 """
+    analytical_layer_flow(storage, kv_z, capacity, exponent, dt)
+
+Integrate gravity drainage for one layer with fixed capacity [m] and conductivity
+[m s⁻¹] over dt [s]. Inflow is added before drainage. Return storage [m] and
+mean flux [m s⁻¹]. Above capacity the flux is constant, leaving only the unused
+part of the timestep for the Brooks-Corey power law.
+"""
+function analytical_layer_flow(storage, kv_z, capacity, exponent, dt)
+    if storage <= 0.0
+        return 0.0, 0.0
+    elseif capacity <= 0.0 || exponent < 1.0
+        return unsatzone_flow_layer(storage, kv_z, capacity, exponent, dt)
+    end
+
+    available = kv_z * dt
+    excess = max(0.0, storage - capacity)
+    if available <= excess
+        return storage - available, kv_z
+    end
+
+    initial = min(storage, capacity)
+    remaining = (available - excess) / capacity
+    b = exponent - 1.0
+    log_ratio = if iszero(b)
+        -remaining
+    else
+        -log1p(b * remaining * pow(initial / capacity, b)) / b
+    end
+    # Retain small fluxes even when the storage ratio rounds to one.
+    drainage = -initial * expm1(log_ratio)
+    return initial - drainage, (excess + drainage) / dt
+end
+
+"""
     vwc_brooks_corey(h, air_entry_pressure, theta_s, theta_r, brooks_corey_exponent)
 
 Return volumetric water content based on the Brooks-Corey soil hydraulic model.

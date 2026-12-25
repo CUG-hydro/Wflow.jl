@@ -829,13 +829,17 @@ function infiltration!(soil_model::SbmSoilModel, dt::Float64)
 end
 
 """
-    unsaturated_zone_flow!(soil_model::SbmSoilModel, dt::Float64)
+    unsaturated_zone_flow!(soil_model::SbmSoilModel, dt::Float64, layer_flow = unsatzone_flow_layer)
 
 Update unsaturated storage `unsaturated_layer_depth` and the `transfer` of water from the unsaturated
 to the saturated store of the SBM soil model for a single timestep, based on the Brooks-Corey
 approach.
 """
-function unsaturated_zone_flow!(soil_model::SbmSoilModel, dt::Float64)
+function unsaturated_zone_flow!(
+        soil_model::SbmSoilModel,
+        dt::Float64,
+        layer_flow::F = unsatzone_flow_layer,
+    ) where {F}
     v = soil_model.variables
     p = soil_model.parameters
 
@@ -857,7 +861,7 @@ function unsaturated_zone_flow!(soil_model::SbmSoilModel, dt::Float64)
                     i,
                     m,
                 )
-                depth, flow_rate = unsatzone_flow_layer(
+                depth, flow_rate = layer_flow(
                     storage[m] + flow_rate * dt,
                     kv_z,
                     thickness[m] * porosity,
@@ -1245,7 +1249,11 @@ function update_soil_water_flow!(
     )
     infiltration!(soil_model, dt)
     # unsaturated zone flow
-    unsaturated_zone_flow!(soil_model, dt)
+    if config.model.soil_analytical_drainage__flag
+        unsaturated_zone_flow!(soil_model, dt, analytical_layer_flow)
+    else
+        unsaturated_zone_flow!(soil_model, dt)
+    end
     # soil evaporation and transpiration
     soil_evaporation!(soil_model, dt)
     transpiration!(soil_model, dt)

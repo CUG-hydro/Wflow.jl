@@ -270,6 +270,26 @@ end
     @test sum_ast == 0.0
 end
 
+@testitem "unit: analytical layer drainage" begin
+    @test !Wflow.ModelSection(; type = Wflow.ModelType.sbm).soil_analytical_drainage__flag
+    flow = Wflow.analytical_layer_flow
+    for dt in (3600.0, 86400.0)
+        capacity = 0.1
+        rate = 0.05 / dt
+        @test flow(0.0, rate, capacity, 4.0, dt) == (0.0, 0.0)
+        @test flow(0.05, 0.0, capacity, 4.0, dt) == (0.05, 0.0)
+        @test flow(0.2, rate, capacity, 4.0, dt) == (0.2 - rate * dt, rate)
+        @test first(flow(0.05, rate, capacity, 1.0, dt)) ≈ 0.05 * exp(-0.5)
+
+        # Half the step drains excess. The remaining half starts at saturation.
+        storage, flux = flow(0.125, rate, capacity, 4.0, dt)
+        @test storage ≈ capacity / cbrt(1.75)
+        @test storage + flux * dt ≈ 0.125
+        halfway, _ = flow(0.125, rate, capacity, 4.0, dt / 2)
+        @test first(flow(halfway, rate, capacity, 4.0, dt / 2)) ≈ storage
+    end
+end
+
 @testitem "unit: Brooks-Corey soil hydraulic model" begin
 
     # Case par_lambda > 0
