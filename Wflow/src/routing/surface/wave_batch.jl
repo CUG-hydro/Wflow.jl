@@ -89,8 +89,7 @@ function batch_overland_chain!(model, domain, dt, steps, plan::WaveBatchPlan, ke
     data = resize!(plan.chain, 32 * (8 + 2 * steps))
     # The first eight columns have the same layout as wave_batch. Then each
     # substep has one inflow column and one output column, with 32 lanes each.
-    inflow = 32 * 8
-    output = inflow + 32 * steps
+    output = 32 * (8 + steps)
     for rows in plan.groups
         for start in 1:32:length(rows)
             count = min(32, length(rows) - start + 1)
@@ -103,20 +102,10 @@ function batch_overland_chain!(model, domain, dt, steps, plan::WaveBatchPlan, ke
                 data[lane + 96] = alpha[v]
                 data[lane + 128] = flow_length[v]
                 data[lane + 160] = q[v] > 0.0 ? pow(q[v], 0.2) : 0.0
-                incoming = transferred = 0.0
-                for k in 0:(steps - 1)
-                    continuing = diverted = 0.0
-                    for source in upstream_nodes[row]
-                        flow = history[steps * (source - 1) + k + 1]
-                        share = flow_fraction_to_river[source]
-                        continuing += flow * (1.0 - share)
-                        diverted += flow * share
-                    end
-                    value = width > 0.0 ? continuing : 0.0
-                    data[inflow + 32 * k + lane] = value
-                    incoming += value * dt
-                    transferred += diverted * dt
-                end
+                incoming, transferred = chain_inflow!(
+                    data, lane, history, upstream_nodes[row], flow_fraction_to_river, width,
+                    dt, steps == 12 ? Val(12) : steps,
+                )
                 qin[v] = data[output - 32 + lane]
                 qin_cumulative[v] = incoming
                 to_river_cumulative[v] = transferred
@@ -167,4 +156,44 @@ function fixed_chain(handle, timestepping, dt)
         return Libdl.dlsym(handle, :wave_chain; throw_error = false)
     end
     return nothing
+end
+
+# A fixed-length vector keeps all substeps of a tributary contiguous. Each
+# component is still accumulated in upstream order. Limit specialization
+# to the common 12-step slope schedule to bound compilation cost.
+@inline function chain_inflow!(data, lane, history, sources, fraction, width, dt, ::Val{N}) where {N}
+    continuing = diverted = zero(SVector{N, Float64})
+    for source in sources
+        share = fraction[source]
+        offset = N * (source - 1)
+        flow = SVector{N, Float64}(ntuple(k -> history[offset + k], Val(N)))
+        continuing += flow * (1.0 - share)
+        diverted += flow * share
+    end
+    incoming = transferred = 0.0
+    for k in 1:N
+        value = width > 0.0 ? continuing[k] : 0.0
+        data[32 * (7 + k) + lane] = value
+        incoming += value * dt
+        transferred += diverted[k] * dt
+    end
+    return incoming, transferred
+end
+
+function chain_inflow!(data, lane, history, sources, fraction, width, dt, steps::Int)
+    incoming = transferred = 0.0
+    for k in 0:(steps - 1)
+        continuing = diverted = 0.0
+        for source in sources
+            flow = history[steps * (source - 1) + k + 1]
+            share = fraction[source]
+            continuing += flow * (1.0 - share)
+            diverted += flow * share
+        end
+        value = width > 0.0 ? continuing : 0.0
+        data[32 * (8 + k) + lane] = value
+        incoming += value * dt
+        transferred += diverted * dt
+    end
+    return incoming, transferred
 end
