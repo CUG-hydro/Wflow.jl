@@ -251,3 +251,22 @@ No optimizer, gradients or neural network are timed.
 ```sh
 pixi run julia -t1 --project=Wflow Wflow/benchmark/sbm_candidates.jl 10 100 true
 ```
+
+### Calendar year 2000 and hourly output check
+
+Build the native libraries and set both environment variables as above.
+Use a new results directory. The two-day warm-ups precede the timed
+366-day fixed and adaptive runs. Both use the daily Moselle inputs and
+write the standard grid, scalar, CSV and final state files. Allow about
+2.5 GB of temporary disk space per run. Only the station CSVs are retained.
+The timer includes initialization and file closure but excludes validation
+and copying. Check all 96 gauges and all time stamps before reporting times.
+
+```sh
+pixi run julia -t1 --project=Wflow Wflow/benchmark/sbm_year.jl "$out/year"
+```
+
+The last run checks 24 hourly output records with adaptive internal routing.
+It spreads one day's precipitation and potential evaporation evenly over
+24 hours and holds temperature constant. It tests output cadence only.
+Use real hourly forcing with the correct accumulation units for flood studies.
