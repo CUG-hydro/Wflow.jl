@@ -1,3 +1,5 @@
+include("wave_batch.jl")
+
 # constant in Manning's equation [-]
 const BETA_KINWAVE = 0.6
 
@@ -243,6 +245,9 @@ function init_kinematic_wave_overland_flow(
 
     variables = OverLandFlowVariables(; n)
     parameters = OverlandFlowParameters(dataset, config, domain)
+    if timestepping.use_halley && Threads.nthreads() == 1
+        @reset timestepping.wave_batch = wave_batch_plan(domain.network)
+    end
     boundary_conditions = LandFlowBC(; n)
     routing_method = KinematicWave()
 
@@ -438,7 +443,6 @@ function update_overland_flow_model!(
         reinfiltration_average,
         reinfiltration_cumulative,
     ) = overland_flow_model.variables
-    (; adaptive) = overland_flow_model.timestepping
 
     @. qlat = inwater / flow_length
 
@@ -446,14 +450,14 @@ function update_overland_flow_model!(
     qin_cumulative .= 0.0
     to_river_cumulative .= 0.0
 
-    t = 0.0
-    while t < dt
-        dt_s =
-            adaptive ? stable_timestep(overland_flow_model, flow_length, 0.02) :
-            overland_flow_model.timestepping.dt_fixed
-        dt_s = check_timestepsize(dt_s, t, dt)
-        kinwave_land_update!(overland_flow_model, domain, dt_s)
-        t += dt_s
+    plan = overland_flow_model.timestepping.wave_batch
+    if isnothing(plan) || any(>(0.0), overland_flow_model.parameters.max_depression_depth)
+        route_overland_steps!(overland_flow_model, domain, dt, nothing, C_NULL)
+    else
+        Libdl.dlopen(plan.path) do handle
+            kernel = Libdl.dlsym(handle, :wave_batch)
+            route_overland_steps!(overland_flow_model, domain, dt, plan, kernel)
+        end
     end
 
     @. q_average = q_cumulative / dt
@@ -462,6 +466,25 @@ function update_overland_flow_model!(
     # `reinfiltration_cumulative` is populated in `update_overland_flow_and_depth!` before
     # this routing update; convert the accumulated volume to an average flow rate here.
     @. reinfiltration_average = reinfiltration_cumulative / dt
+    return nothing
+end
+
+function route_overland_steps!(overland_flow_model, domain, dt, plan, kernel)
+    (; adaptive) = overland_flow_model.timestepping
+    (; flow_length) = domain.parameters
+    t = 0.0
+    while t < dt
+        dt_s =
+            adaptive ? stable_timestep(overland_flow_model, flow_length, 0.02) :
+            overland_flow_model.timestepping.dt_fixed
+        dt_s = check_timestepsize(dt_s, t, dt)
+        if isnothing(plan)
+            kinwave_land_update!(overland_flow_model, domain, dt_s)
+        else
+            batch_overland_step!(overland_flow_model, domain, dt_s, plan, kernel)
+        end
+        t += dt_s
+    end
     return nothing
 end
 

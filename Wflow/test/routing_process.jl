@@ -1620,3 +1620,60 @@ end
     Wflow.update_directional_flow!(overland_flow_model, domain, 2, dt, is_x_direction)
     @test overland_flow_model.variables.qx[2] != 0.0
 end
+
+@testitem "unit: kinematic wave batches" begin
+    n = 35
+    rows = [Int[] for _ in 1:n]
+    rows[34] = [1, 33]
+    rows[35] = [34, 2]
+    network = Wflow.NetworkLand(;
+        order = collect(1:n),
+        upstream_nodes = rows,
+        order_of_subdomains = [[1]],
+        order_subdomain = [collect(1:n)],
+        subdomain_indices = [collect(1:n)],
+    )
+    @test Wflow.wave_batches(network) == [collect(1:33), [34], [35]]
+    withenv("WFLOW_WAVE_LIB" => nothing) do
+        @test isnothing(Wflow.wave_batch_plan(network))
+    end
+    plan = Wflow.wave_batch_plan(network)
+    if !isnothing(plan)
+        domain = Wflow.DomainLand(;
+            network,
+            parameters = Wflow.LandParameters(;
+                surface_flow_width = fill(10.0, n),
+                flow_length = fill(100.0, n),
+                flow_fraction_to_river = fill(0.1, n),
+            ),
+        )
+        function make_model(batch)
+            parameters = Wflow.OverlandFlowParameters(;
+                flow = Wflow.ManningFlowParameters(;
+                    slope = fill(0.01, n), mannings_n = fill(0.072, n),
+                    alpha_pow = 0.4, alpha_term = fill(0.41, n), alpha = fill(2.5, n),
+                ),
+                max_depression_depth = zeros(n),
+            )
+            boundary_conditions = Wflow.LandFlowBC(; n)
+            boundary_conditions.inwater .= 0.01
+            boundary_conditions.inwater[32] = 0.0
+            boundary_conditions.inwater[33] = -1.0e-6
+            return Wflow.OverlandFlowModel(;
+                routing_method = Wflow.KinematicWave(),
+                timestepping = Wflow.TimeStepping(;
+                    adaptive = false, dt_fixed = 300.0, use_halley = true, wave_batch = batch,
+                ),
+                boundary_conditions, parameters,
+                variables = Wflow.OverLandFlowVariables(; n),
+            )
+        end
+        a, b = make_model(nothing), make_model(plan)
+        for model in (a, b)
+            Wflow.update_overland_flow_model!(model, domain, 750.0)
+        end
+        for field in (:q, :h, :storage, :qin, :to_river_average, :q_average)
+            @test getfield(a.variables, field) ≈ getfield(b.variables, field) rtol = 1.0e-12
+        end
+    end
+end

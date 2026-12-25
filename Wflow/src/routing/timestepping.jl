@@ -1,9 +1,16 @@
+struct WaveBatchPlan
+    path::String
+    groups::Vector{Vector{Int}}
+    data::Matrix{Float64}
+end
+
 "Timestepping for river, overland and subsurface flow routing."
 @with_kw struct TimeStepping
     stable_timesteps::Vector{Float64} = Float64[]
     dt_fixed::Float64 = 0.0
     adaptive::Bool = true
     use_halley::Bool = false
+    wave_batch::Union{Nothing, WaveBatchPlan} = nothing
     alpha_coefficient::Float64 = 1.0
 end
 
