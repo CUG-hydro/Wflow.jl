@@ -649,3 +649,19 @@ end
     @test ds["vwc"][:, 1, 1] != ds["vwc"][:, 2, 1]
     Wflow.close_files(model; delete_output = false)
 end
+
+@testitem "unit: grid output converts active cells and clears stale values" begin
+    sel = [CartesianIndex(2, 1), CartesianIndex(1, 2)]
+    dt = 86400.0
+    for T in (Float32, Float64)
+        buffer = ones(T, 2, 2)
+        temp = [291.22, 257.14, 9999.0]
+        Wflow.scatter_grid!(buffer, temp, sel, Wflow.ABSOLUTE_DEGREES, dt, nothing)
+        @test buffer[sel] == T.(temp[1:2] .- 273.15)
+        @test isnan(buffer[1, 1]) && isnan(buffer[2, 2])
+        layered = [Wflow.SVector(0.0, 1.234e-8)]
+        Wflow.scatter_grid!(buffer, layered, sel[1:1], Wflow.MM_PER_DT, dt, 2)
+        @test buffer[sel[1]] == T(Wflow.from_SI(layered[1][2], Wflow.MM_PER_DT; dt_val = dt))
+        @test count(isnan, buffer) == 3
+    end
+end

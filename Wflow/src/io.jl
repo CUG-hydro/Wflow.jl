@@ -517,6 +517,8 @@ end
     output_map::Dict{String, OutputData} = Dict()
     # The reducer associated with the output variables
     reducer::R = nothing
+    # Only setup_grid_netcdf creates unscaled variables with NaN fill values.
+    grid_buffer::Union{Nothing, Matrix{Float32}, Matrix{Float64}} = nothing
 end
 
 @with_kw struct CSVWriter
@@ -783,7 +785,10 @@ function Writer(
             deflatelevel,
         )
         @info "Created an output netCDF file `$output_path_grid` for grid data, using compression level `$deflatelevel`."
-        NCWriter(; output_path = output_path_grid, output_dataset, output_map)
+        NCWriter(;
+            output_path = output_path_grid, output_dataset, output_map,
+            grid_buffer = Matrix{Float32}(undef, length(x_coords), length(y_coords)),
+        )
     else
         NCWriter()
     end
@@ -806,7 +811,10 @@ function Writer(
             float_type = Float64,
         )
         @info "Created a state output netCDF file `$output_path_endstate`."
-        NCWriter(; output_path = output_path_endstate, output_dataset, output_map)
+        NCWriter(;
+            output_path = output_path_endstate, output_dataset, output_map,
+            grid_buffer = Matrix{Float64}(undef, length(x_coords), length(y_coords)),
+        )
 
     else
         NCWriter()
@@ -901,12 +909,48 @@ function write_netcdf_timestep(model::AbstractModel, writer::NCWriter{<:NCDatase
     return nothing
 end
 
+# Scatter only active cells. Keep conversion in Float64 before rounding to
+# the file precision, just as in the generic missing-aware output path.
+function scatter_grid!(buffer, vector, sel, unit, dt, layer)
+    fill!(buffer, NaN)
+    temperature = unit == ABSOLUTE_DEGREES
+    factor = temperature ? 1.0 : to_SI_factor(unit; dt_val = dt)
+    for i in eachindex(sel)
+        value = Float64(isnothing(layer) ? vector[i] : vector[i][layer])
+        buffer[sel[i]] = temperature ? value - 273.15 : value / factor
+    end
+    return buffer
+end
+
+function write_grid_variable!(buffer, variable, vector, sel, unit, dt, time_index)
+    if eltype(vector) <: SVector
+        for layer in eachindex(first(vector))
+            scatter_grid!(buffer, vector, sel, unit, dt, layer)
+            variable[:, :, layer, time_index] = buffer
+        end
+    else
+        scatter_grid!(buffer, vector, sel, unit, dt, nothing)
+        variable[:, :, time_index] = buffer
+    end
+    return nothing
+end
+
 "Write a new timestep with grid data to a netCDF file"
 function write_netcdf_timestep(model::AbstractModel, writer::NCWriter{<:NCDataset, Nothing})
     (; output_dataset, output_map) = writer
     (; clock, domain) = model
 
     time_index = add_time(output_dataset, clock.time)
+    if !isnothing(writer.grid_buffer)
+        for (key, val) in output_map
+            sel = active_indices(domain, val.par)
+            variable = NCDatasets.variable(output_dataset, key)
+            write_grid_variable!(
+                writer.grid_buffer, variable, val.vector, sel, val.unit, clock.dt, time_index,
+            )
+        end
+        return model
+    end
     buffer = zeros(Union{Float64, Missing}, domain.land.network.modelsize)
     for (key, val) in output_map
         (; par, vector, unit) = val
