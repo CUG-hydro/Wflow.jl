@@ -126,8 +126,8 @@ python3 Wflow/benchmark/compare_gauges.py "$out/analytical.csv" "$out/drain.csv"
 | analytical | Analytical | Newton | Newton |
 | drain | Vector analytical | Newton | Newton |
 | halley | Analytical | Halley | Halley |
-| batch | Analytical | Batched Halley | Halley |
-| v9 | Vector analytical | Batched Halley | Halley |
+| batch | Analytical | Batched Halley | Batched Halley |
+| v9 | Vector analytical | Batched Halley | Batched Halley |
 
 For regular model runs set `soil_analytical_drainage__flag = true` and/or
 `kinematic_wave__halley_flag = true` under `[model]`. The corresponding
@@ -136,8 +136,37 @@ The benchmark isolates the selected libraries, checks eligibility and can
 save the last run's configured scalar CSV to a new file (third argument).
 
 Vector drainage requires four layers with an exponential conductivity profile.
-Batched routing uses a single thread and groups up to 32 independent overland
-cells per call. It retains the adaptive step calculation and the original river
-and reservoir order. Surface depression storage uses the scalar solver.
-Halley uses a different convergence criterion and can change flows. Check
-timings and errors together before choosing a mode for a new basin.
+Batched routing uses a single thread and groups up to 32 independent cells.
+Adaptive routing still recomputes the global step after each substep. With
+2–64 equal, integer-second substeps, the native solver can finish a batch
+across the whole interval before moving downstream. Rebuild the wave library
+after upgrading. Older libraries fall back to single-step batches. Surface
+depression storage, linked reservoirs, competing release outlets, negative
+river inflows and 1D floodplains disable batching for the affected domain.
+Halley can change flows. Check timings and errors for each basin.
+
+### Paired full runs and event replay
+
+Use the libraries above. The paired script warms up both modes, then reverses
+their order on alternating repeats. It runs the official 31-day cold-start
+case including initialization and output. The fixed variant uses the V9
+routing intervals (7200 s land, 3600 s river, 86400 s subsurface). Compare
+solvers **within** each timestep policy. Switching policies changes the
+numerical solution. Set WFLOW_BENCH_ROUTING=fixed for individual sbm_run.jl runs.
+
+```sh
+pixi run julia --startup-file=no -t1 --project=Wflow Wflow/benchmark/sbm_paired.jl "$out" 3 > "$out/paired.csv"
+for policy in fixed adaptive; do
+    python3 Wflow/benchmark/compare_gauges.py "$out/$policy-analytical.csv" "$out/$policy-v9.csv"
+done
+pixi run julia --startup-file=no -t1 --project=Wflow Wflow/benchmark/canopy_snow.jl 3
+```
+
+The paired runs exclude event replay. For repeated candidates, construct
+`cache = Wflow.CanopySnowCache(model)` once per event, then use
+`Wflow.run_timestep!(model; update_func = cache, write_model_output = false)`
+on each step of each serial candidate. Start every candidate from the same
+event state. Only vary downstream parameters such as horizontal conductivity.
+The cache checks the incoming state and inputs and requires HBV snow without
+glaciers. Budget about 10 MB per cached day for 50,000 cells, plus static
+parameters. Discard the cache when the window or upstream inputs change.

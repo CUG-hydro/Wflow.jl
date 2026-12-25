@@ -9,6 +9,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+- Add optional single-threaded SIMD river routing and fixed-substep fusion for
+  kinematic waves, with scalar handling of unsupported configurations.
+- Add optional canopy and snow replay for repeated SBM calibration windows.
+  See the [SBM benchmark instructions](../Wflow/benchmark/README.md).
+
 The change of using drainable and dynamic fillable porosity for computing water table
 changes ([#730](https://github.com/Deltares/Wflow.jl/pull/730)) instead of using the
 effective porosity (difference between saturated and residual water content) can have a

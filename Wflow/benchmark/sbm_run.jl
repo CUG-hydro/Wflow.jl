@@ -9,6 +9,13 @@ function simulate(mode, warmup, save_csv = nothing)
         start = time_ns()
         config = Wflow.Config(joinpath(@__DIR__, "..", "test", "sbm_config.toml"))
         config.dir_output = dir
+        routing = get(ENV, "WFLOW_BENCH_ROUTING", "adaptive")
+        @assert routing in ("fixed", "adaptive")
+        if routing == "fixed"
+            config.model.kinematic_wave__adaptive_time_step_flag = false
+            config.model.land_kinematic_wave__time_step = 7200.0
+            config.model.river_kinematic_wave__time_step = 3600.0
+        end
         if mode != "default"
             config.model.soil_analytical_drainage__flag = true
         end
@@ -26,6 +33,12 @@ function simulate(mode, warmup, save_csv = nothing)
             flow = model.routing.overland_flow
             @assert !isnothing(flow.timestepping.wave_batch) "Wave library unavailable"
             @assert !any(>(0.0), flow.parameters.max_depression_depth)
+            river = model.routing.river_flow
+            if routing == "fixed"
+                @assert !isempty(flow.timestepping.wave_batch.history) "Rebuild wave_batch.c"
+                plan = river.timestepping.wave_batch
+                @assert !isnothing(plan) && !isempty(plan.history) "River fusion not exercised"
+            end
         end
         if mode in ("drain", "v9")
             # Probe on a copy outside the timed region. An unavailable library
