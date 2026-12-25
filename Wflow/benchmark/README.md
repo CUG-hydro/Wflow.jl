@@ -270,3 +270,22 @@ The last run checks 24 hourly output records with adaptive internal routing.
 It spreads one day's precipitation and potential evaporation evenly over
 24 hours and holds temperature constant. It tests output cadence only.
 Use real hourly forcing with the correct accumulation units for flood studies.
+
+## Profile the three Moselle calibration windows
+
+After setting the native library paths above, run from the repository root.
+
+```sh
+julia -t1 --project=Wflow Wflow/benchmark/sbm_event_stages.jl
+```
+
+Optionally append the path to V9's `land_ratio.txt` to use the original
+conductivity multipliers. Without a file, every multiplier is one. The
+script starts from the official restart, advances continuously to the start
+of each window (days 34–51, 55–72 and 146–163), then evaluates 54 cached
+daily steps at gauge 9116084. Fixed land and river substeps are 7200 and
+3600 seconds. All timings are seconds. The output column covers storage,
+balance and gauge extraction, with no disk writes in the timed loop.
+Each repeat checks the gauge series against ordinary event replay. Compare
+subsurface plus soil_storage to V9's combined subsurface/post-processing
+stage. Reset is separate because the V9 stage counters exclude it.
