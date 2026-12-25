@@ -90,6 +90,21 @@ function LandHydrologySBM(dataset::NCDataset, config::Config, domain::DomainLand
     )
 end
 
+function update_canopy_snow!(land::LandHydrologySBM, domain, config, dt, ::Nothing, time)
+    (; interception, snow, atmospheric_forcing) = land
+    update_interception_model!(interception, atmospheric_forcing, dt)
+
+    update_bc_snow_model!(snow, (; interception))
+    update_snow_model!(snow, atmospheric_forcing, dt)
+
+    if config.model.snow_gravitational_transport__flag
+        lateral_snow_transport!(snow, domain.land, dt)
+    end
+    return nothing
+end
+
+include("vegetation/canopy_snow_cache.jl")
+
 "Update land hydrology model with SBM soil model for a single timestep"
 function update_land_hydrology_model!(
         land_hydrology_model::LandHydrologySBM,
@@ -97,6 +112,8 @@ function update_land_hydrology_model!(
         domain::Domain,
         config::Config,
         dt::Float64,
+        cache = nothing,
+        time = nothing,
     )
     (; parameters) = domain.land
     (;
@@ -111,14 +128,7 @@ function update_land_hydrology_model!(
         atmospheric_forcing,
     ) = land_hydrology_model
 
-    update_interception_model!(interception, atmospheric_forcing, dt)
-
-    update_bc_snow_model!(snow, (; interception))
-    update_snow_model!(snow, atmospheric_forcing, dt)
-
-    if config.model.snow_gravitational_transport__flag
-        lateral_snow_transport!(snow, domain.land, dt)
-    end
+    update_canopy_snow!(land_hydrology_model, domain, config, dt, cache, time)
 
     update_glacier_model!(glacier, atmospheric_forcing, dt)
 

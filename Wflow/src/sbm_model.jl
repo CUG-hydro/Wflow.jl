@@ -58,14 +58,17 @@ function Model(config::Config, type::SbmModel)
 end
 
 "update the `sbm` model type for a single timestep"
-function update_model!(model::AbstractModel{<:SbmModel})
+function update_model!(
+        model::AbstractModel{<:SbmModel},
+        cache::Union{Nothing, CanopySnowCache} = nothing,
+    )
     (; routing, land, domain, clock, config) = model
     (; soil, runoff, demand) = land
     (; kv_profile) = land.soil.parameters
     (; subsurface_flow) = routing
     (; boundary_conditions) = routing.subsurface_flow
 
-    update_land_hydrology_model!(land, routing, domain, config, clock.dt)
+    update_land_hydrology_model!(land, routing, domain, config, clock.dt, cache, clock.time)
 
     # set river stage and storage (subsurface flow boundary)
     update_river_storage_stage!(boundary_conditions.river, routing.river_flow)
