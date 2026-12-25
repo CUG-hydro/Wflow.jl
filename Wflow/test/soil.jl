@@ -172,6 +172,20 @@ end
     @test soil_model.variables.unsaturated_layer_depth[1] ≈
         SVector(0.0013083267609636298, 0.00020814799974448514, 0.0, 0.0, 0.0, 0.0)
     @test soil_model.variables.transfer[1] ≈ 8.065015493937412e-15
+
+    v = soil_model.variables
+    storage = v.unsaturated_layer_depth[1]
+    v.n_unsatlayers[1] = 1
+    Wflow.unsaturated_zone_flow!(soil_model, dt)
+    @test v.unsaturated_layer_depth[1][2:end] == storage[2:end]
+    @test storage[1] + v.infiltration[1] * dt ≈
+        v.unsaturated_layer_depth[1][1] + v.transfer[1] * dt
+
+    storage = v.unsaturated_layer_depth[1]
+    v.n_unsatlayers[1] = 0
+    Wflow.unsaturated_zone_flow!(soil_model, dt)
+    @test v.transfer[1] == 0.0
+    @test v.unsaturated_layer_depth[1] == storage
 end
 
 @testitem "unit: soil_evaporation!" begin

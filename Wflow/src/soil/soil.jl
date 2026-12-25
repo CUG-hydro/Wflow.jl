@@ -842,33 +842,31 @@ function unsaturated_zone_flow!(soil_model::SbmSoilModel, dt::Float64)
     n = length(v.transfer)
     threaded_foreach(1:n; basesize = 250) do i
         if v.n_unsatlayers[i] > 0
-            # Brooks-Corey approach
-            z = cumsum(v.unsaturated_layer_thickness[i])
-            flow_rate = 0.0
+            # Only active layers contribute to depth. Write the column back once.
+            thickness = v.unsaturated_layer_thickness[i]
+            storage = v.unsaturated_layer_depth[i]
+            porosity = p.theta_s[i] - p.theta_r[i]
+            flow_rate = v.infiltration[i]
+            z = 0.0
             for m in 1:v.n_unsatlayers[i]
-                l_sat = v.unsaturated_layer_thickness[i][m] * (p.theta_s[i] - p.theta_r[i])
+                z += thickness[m]
                 kv_z = hydraulic_conductivity_at_depth(
                     p.kv_profile,
                     p.vertical_hydraulic_conductivity_factor,
-                    z[m],
+                    z,
                     i,
                     m,
                 )
-                unsaturated_layer_depth = if m == 1
-                    v.unsaturated_layer_depth[i][m] + v.infiltration[i] * dt
-                else
-                    v.unsaturated_layer_depth[i][m] + flow_rate * dt
-                end
-                unsaturated_layer_depth, flow_rate = unsatzone_flow_layer(
-                    unsaturated_layer_depth,
+                depth, flow_rate = unsatzone_flow_layer(
+                    storage[m] + flow_rate * dt,
                     kv_z,
-                    l_sat,
+                    thickness[m] * porosity,
                     p.brooks_corey_exponent[i][m],
                     dt,
                 )
-                v.unsaturated_layer_depth[i] =
-                    setindex(v.unsaturated_layer_depth[i], unsaturated_layer_depth, m)
+                storage = setindex(storage, depth, m)
             end
+            v.unsaturated_layer_depth[i] = storage
             v.transfer[i] = flow_rate
         else
             v.transfer[i] = 0.0
