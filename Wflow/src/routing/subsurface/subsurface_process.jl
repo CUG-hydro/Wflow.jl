@@ -77,6 +77,19 @@ function kw_ssf_newton_raphson(q, constant_term, celerity, dt, dx)
     return q
 end
 
+# Rounding to 12 significant digits can change ceil only near an integer.
+# Keep the original decimal rounding at boundaries and for extreme inputs.
+@inline function ssf_substeps(change)
+    ratio = change / 0.1
+    if 1.0e-12 <= ratio < 1.0e9
+        lower = floor(ratio)
+        if ratio - lower > 1.0e-11 * ratio
+            return Int(lower) + 1
+        end
+    end
+    return Int(ceil(round(ratio; sigdigits = 12)))
+end
+
 """
     kinematic_wave_ssf(q_in, q_prev, zi_prev, q_net_bnds, slope, sy, d, dt, dx, dw, q_max, kh_profile, soil, i)
 
@@ -126,10 +139,7 @@ function kinematic_wave_ssf(
         water_table_depth = clamp(water_table_depth, 0.0, d)
         # constrain water table depth change to 0.1 m per (sub) timestep based on first `zi`
         # computation
-        max_delta_zi = 0.1
-        its = Int(
-            ceil(round(abs(water_table_depth - zi_prev) / max_delta_zi; sigdigits = 12)),
-        )
+        its = ssf_substeps(abs(water_table_depth - zi_prev))
         if its > 1
             dt_s = dt / its
             q_sum = 0.0

@@ -1677,3 +1677,15 @@ end
         end
     end
 end
+
+@testitem "unit: subsurface substeps preserve decimal rounding around thresholds" begin
+    reference(change) = Int(ceil(round(change / 0.1; sigdigits = 12)))
+    for n in (0, 1, 2, 10, 99, 100, 999, 10000, 10^9)
+        threshold = 0.1 * n
+        for change in (prevfloat(threshold), threshold, nextfloat(threshold),
+                threshold * (1 + 4e-12), threshold * (1 + 2e-11))
+            change < 0 && continue
+            @test Wflow.ssf_substeps(change) == reference(change)
+        end
+    end
+end
