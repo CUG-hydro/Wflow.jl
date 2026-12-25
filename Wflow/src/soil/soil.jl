@@ -1146,58 +1146,52 @@ function capillary_flux!(soil_model::SbmSoilModel, dt::Float64)
 
     n = length(rooting_depth)
     threaded_foreach(1:n; basesize = 1000) do i
-        if v.n_unsatlayers[i] > 0
-            ksat = hydraulic_conductivity_at_depth(
-                p.kv_profile,
-                p.vertical_hydraulic_conductivity_factor,
-                v.water_table_depth[i],
-                i,
-                v.n_unsatlayers[i],
-            )
-            maxcapflux = max(
-                0.0,
-                min(
-                    ksat,
-                    v.actual_evaporation_unsaturated_store[i],
-                    v.unsaturated_store_capacity[i] / dt,
-                    v.drainable_water_depth[i] / dt,
-                ),
-            )
-
-            capflux = if v.water_table_depth[i] > rooting_depth[i]
-                maxcapflux * pow(
-                    1.0 - min(v.water_table_depth[i], p.cap_hmax[i]) / (p.cap_hmax[i]),
-                    p.cap_n[i],
-                )
-            else
-                0.0
-            end
-            netcapflux = capflux
-            actual_capillary_flux = 0.0
-            for k in v.n_unsatlayers[i]:-1:1
-                toadd = min(
-                    netcapflux,
-                    max(
-                        (
-                            v.unsaturated_layer_thickness[i][k] *
-                                (p.theta_s[i] - p.theta_r[i]) -
-                                v.unsaturated_layer_depth[i][k]
-                        ) / dt,
-                        0.0,
-                    ),
-                )
-                v.unsaturated_layer_depth[i] = setindex(
-                    v.unsaturated_layer_depth[i],
-                    v.unsaturated_layer_depth[i][k] + toadd * dt,
-                    k,
-                )
-                netcapflux -= toadd
-                actual_capillary_flux += toadd
-            end
-            v.actual_capillary_flux[i] = actual_capillary_flux
-        else
+        layers = v.n_unsatlayers[i]
+        water_table = v.water_table_depth[i]
+        # Eliminate zero supply or demand before evaluating conductivity at the water table.
+        if layers == 0 || !(water_table > rooting_depth[i]) ||
+                v.actual_evaporation_unsaturated_store[i] <= 0.0 ||
+                v.unsaturated_store_capacity[i] <= 0.0 || v.drainable_water_depth[i] <= 0.0 ||
+                (water_table >= p.cap_hmax[i] > 0.0 && p.cap_n[i] > 0.0)
             v.actual_capillary_flux[i] = 0.0
+            return nothing
         end
+
+        ksat = hydraulic_conductivity_at_depth(
+            p.kv_profile,
+            p.vertical_hydraulic_conductivity_factor,
+            water_table,
+            i,
+            layers,
+        )
+        maxcapflux = max(
+            0.0,
+            min(
+                ksat,
+                v.actual_evaporation_unsaturated_store[i],
+                v.unsaturated_store_capacity[i] / dt,
+                v.drainable_water_depth[i] / dt,
+            ),
+        )
+        netcapflux = maxcapflux * pow(
+            1.0 - min(water_table, p.cap_hmax[i]) / p.cap_hmax[i],
+            p.cap_n[i],
+        )
+
+        storage = v.unsaturated_layer_depth[i]
+        thickness = v.unsaturated_layer_thickness[i]
+        porosity = p.theta_s[i] - p.theta_r[i]
+        actual_capillary_flux = 0.0
+        for k in layers:-1:1
+            iszero(netcapflux) && break
+            capacity = max((thickness[k] * porosity - storage[k]) / dt, 0.0)
+            toadd = min(netcapflux, capacity)
+            storage = setindex(storage, storage[k] + toadd * dt, k)
+            netcapflux -= toadd
+            actual_capillary_flux += toadd
+        end
+        v.unsaturated_layer_depth[i] = storage
+        v.actual_capillary_flux[i] = actual_capillary_flux
     end
     return nothing
 end

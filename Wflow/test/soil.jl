@@ -343,6 +343,38 @@ end
     Wflow.capillary_flux!(soil_model, dt)
 
     @test soil_model.variables.actual_capillary_flux[1] ≈ 8.235506588899334e-10
+
+    v = soil_model.variables
+    p = soil_model.parameters
+    # A full bottom layer passes the flux to the next layer only.
+    full = v.unsaturated_layer_thickness[1][N] * (p.theta_s[1] - p.theta_r[1])
+    initial = Base.setindex(v.unsaturated_layer_depth[1], full, N)
+    v.unsaturated_layer_depth[1] = initial
+    Wflow.capillary_flux!(soil_model, dt)
+    added = v.actual_capillary_flux[1] * dt
+    @test added > 0.0
+    @test v.unsaturated_layer_depth[1] == Base.setindex(initial, initial[N - 1] + added, N - 1)
+
+    for field in (
+            v.water_table_depth,
+            v.actual_evaporation_unsaturated_store,
+            v.unsaturated_store_capacity,
+            v.drainable_water_depth,
+            v.n_unsatlayers,
+        )
+        value = field[1]
+        field[1] = 0
+        v.actual_capillary_flux[1] = 1.0
+        v.unsaturated_layer_depth[1] = initial
+        Wflow.capillary_flux!(soil_model, dt)
+        @test iszero(v.actual_capillary_flux[1])
+        @test v.unsaturated_layer_depth[1] == initial
+        field[1] = value
+    end
+    v.water_table_depth[1] = p.cap_hmax[1]
+    Wflow.capillary_flux!(soil_model, dt)
+    @test iszero(v.actual_capillary_flux[1])
+    @test v.unsaturated_layer_depth[1] == initial
 end
 
 @testitem "unit: update_soil_water_storage! SbmSoilModel" begin
