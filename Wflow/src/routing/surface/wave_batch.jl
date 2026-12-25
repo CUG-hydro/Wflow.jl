@@ -75,3 +75,84 @@ function batch_overland_step!(model, domain, dt, plan::WaveBatchPlan, kernel::Pt
     end
     return nothing
 end
+
+# Finish all fixed substeps for a batch before visiting downstream cells.
+# Each source's history is contiguous. No dependence on other cells in the
+# same group, and no global timestep selection between these solves.
+function batch_overland_chain!(model, domain, dt, steps, plan::WaveBatchPlan, kernel::Ptr{Cvoid})
+    (; q, h, qin, qlat, storage, q_cumulative, qin_cumulative, to_river_cumulative) =
+        model.variables
+    (; flow_length, surface_flow_width, flow_fraction_to_river) = domain.parameters
+    (; order, upstream_nodes) = domain.network
+    (; alpha) = model.parameters
+    history = resize!(plan.history, steps * length(q))
+    data = resize!(plan.chain, 32 * (8 + 2 * steps))
+    # The first eight columns have the same layout as wave_batch. Then each
+    # substep has one inflow column and one output column, with 32 lanes each.
+    inflow = 32 * 8
+    output = inflow + 32 * steps
+    for rows in plan.groups
+        for start in 1:32:length(rows)
+            count = min(32, length(rows) - start + 1)
+            for lane in 1:count
+                row = rows[start + lane - 1]
+                v = order[row]
+                width = surface_flow_width[v]
+                data[lane + 32] = q[v]
+                data[lane + 64] = qlat[v]
+                data[lane + 96] = alpha[v]
+                data[lane + 128] = flow_length[v]
+                data[lane + 160] = q[v] > 0.0 ? pow(q[v], 0.2) : 0.0
+                incoming = transferred = 0.0
+                for k in 0:(steps - 1)
+                    continuing = diverted = 0.0
+                    for source in upstream_nodes[row]
+                        flow = history[steps * (source - 1) + k + 1]
+                        share = flow_fraction_to_river[source]
+                        continuing += flow * (1.0 - share)
+                        diverted += flow * share
+                    end
+                    value = width > 0.0 ? continuing : 0.0
+                    data[inflow + 32 * k + lane] = value
+                    incoming += value * dt
+                    transferred += diverted * dt
+                end
+                qin[v] = data[output - 32 + lane]
+                qin_cumulative[v] = incoming
+                to_river_cumulative[v] = transferred
+            end
+            fallback = ccall(
+                kernel, UInt32, (Ptr{Cdouble}, Cint, Cdouble, Cint), data, count, dt, steps,
+            )
+            for lane in 1:count
+                v = order[rows[start + lane - 1]]
+                width = surface_flow_width[v]
+                area = data[lane + 224]
+                if !iszero(fallback & (UInt32(1) << (lane - 1)))
+                    # An exceptional step invalidates subsequent steps in this lane.
+                    discharge = q[v]
+                    for k in 0:(steps - 1)
+                        discharge, area = kinematic_wave_halley(
+                            data[inflow + 32 * k + lane], discharge, qlat[v], alpha[v],
+                            dt, flow_length[v],
+                        )
+                        data[output + 32 * k + lane] = discharge
+                    end
+                end
+                total = 0.0
+                for k in 0:(steps - 1)
+                    discharge = data[output + 32 * k + lane]
+                    history[steps * (v - 1) + k + 1] = discharge
+                    total += discharge * dt
+                end
+                q[v] = history[steps * v]
+                q_cumulative[v] = total
+                if width > 0.0
+                    h[v] = area / width
+                end
+                storage[v] = flow_length[v] * width * h[v]
+            end
+        end
+    end
+    return nothing
+end

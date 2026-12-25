@@ -455,6 +455,16 @@ function update_overland_flow_model!(
         route_overland_steps!(overland_flow_model, domain, dt, nothing, C_NULL)
     else
         Libdl.dlopen(plan.path) do handle
+            (; adaptive, dt_fixed) = overland_flow_model.timestepping
+            if !adaptive && isinteger(dt_fixed) && dt_fixed > 0 && 2 <= dt / dt_fixed <= 64 &&
+                    iszero(rem(dt, dt_fixed))
+                chain = Libdl.dlsym(handle, :wave_chain; throw_error = false)
+                if !isnothing(chain)
+                    return batch_overland_chain!(
+                        overland_flow_model, domain, dt_fixed, Int(dt / dt_fixed), plan, chain,
+                    )
+                end
+            end
             kernel = Libdl.dlsym(handle, :wave_batch)
             route_overland_steps!(overland_flow_model, domain, dt, plan, kernel)
         end

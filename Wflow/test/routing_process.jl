@@ -1669,11 +1669,14 @@ end
             )
         end
         a, b = make_model(nothing), make_model(plan)
-        for model in (a, b)
-            Wflow.update_overland_flow_model!(model, domain, 750.0)
-        end
-        for field in (:q, :h, :storage, :qin, :to_river_average, :q_average)
-            @test getfield(a.variables, field) ≈ getfield(b.variables, field) rtol = 1.0e-12
+        # Exact fixed chains, a partial final step and a long interval.
+        for dt in (3600.0, 750.0, 600.0, 19200.0, 19500.0)
+            for model in (a, b)
+                Wflow.update_overland_flow_model!(model, domain, dt)
+            end
+            for field in (:q, :h, :storage, :qin, :to_river_average, :q_average, :qin_average)
+                @test getfield(a.variables, field) ≈ getfield(b.variables, field) rtol = 1.0e-12
+            end
         end
     end
 end
