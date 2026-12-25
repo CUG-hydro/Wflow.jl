@@ -25,6 +25,10 @@ function check_routing(io, mode)
         end
         model = Wflow.Model(config)
         try
+            for (name, domain) in pairs((; land = model.domain.land, river = model.domain.river))
+                rows = domain.network.upstream_nodes
+                println(stderr, name, " upstream_bytes=", Base.summarysize(rows))
+            end
             (; overland_flow, river_flow, subsurface_flow) = model.routing
             reservoir = river_flow.boundary_conditions.reservoir
             components = (overland_flow, river_flow, subsurface_flow, reservoir, model.land.soil)
