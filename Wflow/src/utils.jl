@@ -390,15 +390,17 @@ function set_layerthickness(
         cum_depth::SVector,
         thickness::SVector{N, Float64},
     )::SVector{N, Float64} where {N}
-    thicknesslayers = thickness .* MISSING_VALUE
-    for i in 1:length(thicknesslayers)
+    # Construct the immutable vector once, with a compile-time index for each layer.
+    layers = ntuple(Val(N)) do i
         if reference_depth > cum_depth[i + 1]
-            thicknesslayers = setindex(thicknesslayers, thickness[i], i)
+            thickness[i]
         elseif reference_depth - cum_depth[i] > 0.0
-            thicknesslayers = setindex(thicknesslayers, reference_depth - cum_depth[i], i)
+            reference_depth - cum_depth[i]
+        else
+            MISSING_VALUE
         end
     end
-    return thicknesslayers
+    return SVector{N, Float64}(layers)
 end
 
 function number_of_active_layers(thickness::SVector)::Int

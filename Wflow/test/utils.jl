@@ -282,3 +282,19 @@ end
     @test Wflow.lens_path(@optic(_.land)) == "land"
     @test Wflow.lens_path(@optic(_.land.soil.variables.zi)) == "land.soil.variables.zi"
 end
+
+@testitem "unit: set_layerthickness at water table boundaries" begin
+    using StaticArrays: SVector
+
+    depths = SVector(0.0, 0.25, 1.0)
+    layers = SVector(0.25, 0.75)
+    for (depth, expected) in (
+            (0.0, SVector(NaN, NaN)),
+            (0.25, SVector(0.25, NaN)),
+            (0.75, SVector(0.25, 0.5)),
+            (1.0, layers),
+            (1.25, layers),
+        )
+        @test isequal(Wflow.set_layerthickness(depth, depths, layers), expected)
+    end
+end
