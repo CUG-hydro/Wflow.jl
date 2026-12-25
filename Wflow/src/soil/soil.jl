@@ -829,6 +829,53 @@ function infiltration!(soil_model::SbmSoilModel, dt::Float64)
 end
 
 """
+    try_vector_drainage!(soil_model, dt)
+
+Attempt the optional four-layer analytical kernel (see drainage_avx512.c).
+Return false without modifying state when a supported kernel is unavailable.
+"""
+function try_vector_drainage!(model::SbmSoilModel, dt::Float64)
+    path = get(ENV, "WFLOW_DRAINAGE_LIB", "")
+    p, v = model.parameters, model.variables
+    if isempty(path) || !Sys.islinux() || Sys.ARCH != :x86_64 ||
+            !isabspath(path) || !(model isa SbmSoilModel{4}) ||
+            !(p.kv_profile isa KvExponential) || !(isfinite(dt) && dt > 0)
+        return false
+    end
+
+    profile = p.kv_profile
+    n = length(v.transfer)
+    arrays = (
+        v.unsaturated_layer_depth, v.unsaturated_layer_thickness, v.n_unsatlayers,
+        v.infiltration, p.theta_s, p.theta_r, p.brooks_corey_exponent,
+        p.vertical_hydraulic_conductivity_factor, profile.kv_0,
+        profile.hydraulic_conductivity_scale_parameter,
+    )
+    all(x -> length(x) == n, arrays) || return false
+    handle = Libdl.dlopen_e(path, Libdl.RTLD_NOW | Libdl.RTLD_LOCAL)
+    handle == C_NULL && return false
+    try
+        kernel = Libdl.dlsym_e(handle, :wflow_drainage_v1)
+        kernel == C_NULL && return false
+        return ccall(
+            kernel, Cint,
+            (
+                Int64, Cdouble, Ptr{Cvoid}, Ptr{Cdouble}, Ptr{Cvoid}, Ptr{Int64},
+                Ptr{Cdouble}, Ptr{Cdouble}, Ptr{Cdouble}, Ptr{Cvoid}, Ptr{Cvoid},
+                Ptr{Cdouble}, Ptr{Cdouble},
+            ),
+            n, dt, v.unsaturated_layer_depth, v.transfer,
+            v.unsaturated_layer_thickness, v.n_unsatlayers, v.infiltration,
+            p.theta_s, p.theta_r, p.brooks_corey_exponent,
+            p.vertical_hydraulic_conductivity_factor, profile.kv_0,
+            profile.hydraulic_conductivity_scale_parameter,
+        ) == 1
+    finally
+        Libdl.dlclose(handle)
+    end
+end
+
+"""
     unsaturated_zone_flow!(soil_model::SbmSoilModel, dt::Float64, layer_flow = unsatzone_flow_layer)
 
 Update unsaturated storage `unsaturated_layer_depth` and the `transfer` of water from the unsaturated
@@ -840,6 +887,9 @@ function unsaturated_zone_flow!(
         dt::Float64,
         layer_flow::F = unsatzone_flow_layer,
     ) where {F}
+    if layer_flow === analytical_layer_flow && try_vector_drainage!(soil_model, dt)
+        return nothing
+    end
     v = soil_model.variables
     p = soil_model.parameters
 

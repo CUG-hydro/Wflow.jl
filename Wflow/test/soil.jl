@@ -485,3 +485,38 @@ end
         43.34734038380604
     @test soil_model.variables.total_soil_water_storage[1] ≈ 0.43856081721959095
 end
+
+@testitem "unit: optional vector drainage" begin
+    include("testing_utils.jl")
+    n = 13 # Tail block and columns with no active layers.
+    for dt in (3600.0, 86400.0)
+        model = init_sbm_soil_model(
+            n, 4;
+            unsaturated_layer_thickness = fill(SVector(0.05, 0.1, 0.2, 0.3), n),
+            unsaturated_layer_depth = fill(SVector(0.021, 0.01, 0.0, 0.14), n),
+            n_unsatlayers = [i % 5 for i in 1:n],
+            theta_s = fill(0.5, n), theta_r = fill(0.1, n),
+            kv_profile = Wflow.KvExponential(fill(1.0e-6, n), fill(2.0, n)),
+            vertical_hydraulic_conductivity_factor = fill(SVector(1.0, 0.8, 0.7, 0.2), n),
+            brooks_corey_exponent = fill(SVector(4.0, 6.0, 8.0, 10.0), n),
+            infiltration = fill(1.0e-8, n),
+        )
+        reference = deepcopy(model)
+        withenv("WFLOW_DRAINAGE_LIB" => nothing) do
+            @test !Wflow.try_vector_drainage!(reference, dt)
+            Wflow.unsaturated_zone_flow!(reference, dt, Wflow.analytical_layer_flow)
+        end
+        if !isempty(get(ENV, "WFLOW_DRAINAGE_LIB", ""))
+            @test Wflow.try_vector_drainage!(model, dt)
+        else
+            Wflow.unsaturated_zone_flow!(model, dt, Wflow.analytical_layer_flow)
+        end
+        @test model.variables.transfer ≈ reference.variables.transfer rtol = 1.0e-12
+        @test all(
+            isapprox(a, b; rtol = 1.0e-12) for (a, b) in zip(
+                model.variables.unsaturated_layer_depth,
+                reference.variables.unsaturated_layer_depth,
+            )
+        )
+    end
+end

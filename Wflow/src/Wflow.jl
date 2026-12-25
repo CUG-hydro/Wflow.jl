@@ -1,6 +1,7 @@
 module Wflow
 
 import BasicModelInterface as BMI
+import Libdl
 
 using Accessors: @optic, @reset, PropertyLens
 using Base.Threads: nthreads
