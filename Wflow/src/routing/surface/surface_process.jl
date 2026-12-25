@@ -23,12 +23,12 @@ lateral_snow_transport!(snow::NoSnowModel, domain::DomainLand, dt::Float64) = no
 
 "Kinematic wave surface flow rate for a single cell and timestep"
 function kinematic_wave(q_in, q_prev, q_lat, alpha, dt, dx)
-    if q_in + q_prev + q_lat ≈ 0.0
+    if iszero(q_in + q_prev + q_lat)
         return 0.0, 0.0
     else
         dt_dx = dt / dx
         # constant_term = (dt/dx)*q_in + alpha*q_prev³ᐟ⁵) + dt*q_lat
-        u_prev = q_prev >= 0.0 ? pow(q_prev, 0.2) : 0.0
+        u_prev = q_prev > 0.0 ? pow(q_prev, 0.2) : 0.0
 
         constant_term = dt_dx * q_in + alpha * u_prev * u_prev * u_prev + dt * q_lat
 
@@ -57,9 +57,14 @@ function kinematic_wave(q_in, q_prev, q_lat, alpha, dt, dx)
                 break
             end
             df_u = u2 * (const_1 * u2 + const_2)
+            previous = u
             u -= f_u / df_u
             if isnan(u) || u <= 0.0
                 u = KIN_WAVE_MIN_FLOW_QROOT
+            end
+            # Once rounding or the lower bound fixes u, more iterations cannot change it.
+            if u == previous
+                break
             end
         end
         u = max(u, KIN_WAVE_MIN_FLOW_QROOT)

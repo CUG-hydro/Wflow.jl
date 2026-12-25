@@ -17,6 +17,13 @@
     q_prev = 0.0
     q_lat = 0.0
     @test Wflow.kinematic_wave(q_in, q_prev, q_lat, alpha, dt, dx) == (0.0, 0.0)
+
+    # A net loss can pin Newton iteration to the flow floor.
+    u = Wflow.KIN_WAVE_MIN_FLOW_QROOT
+    u3 = u * u * u
+    @test Wflow.kinematic_wave(0.0, 0.01, -1.0, alpha, dt, dx) ==
+        (u3 * u * u, alpha * u3)
+    @test Wflow.kinematic_wave(0.0, 0.01, -0.01, alpha, dt, dx) == (0.0, 0.0)
 end
 
 @testitem "unit: ssf_celerity" begin
