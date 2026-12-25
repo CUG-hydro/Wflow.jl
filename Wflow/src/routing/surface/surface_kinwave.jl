@@ -1,4 +1,5 @@
 include("wave_batch.jl")
+include("river_batch.jl")
 
 # constant in Manning's equation [-]
 const BETA_KINWAVE = 0.6
@@ -119,6 +120,10 @@ function init_kinematic_wave_river_flow(
     n = length(indices)
 
     timestepping = init_kinematic_wave_timestepping(config, n; domain = "river")
+
+    if timestepping.use_halley && Threads.nthreads() == 1 && !config.model.floodplain_1d__flag
+        @reset timestepping.wave_batch = river_batch_plan(domain.network, reservoir)
+    end
 
     allocation =
         do_water_demand(config) ? AllocationRiverModel(; n) : NoAllocationRiverModel(n)
@@ -746,7 +751,7 @@ function update_river_flow_model!(
     (; reservoir, inwater) = river_flow_model.boundary_conditions
     (; flow_length) = domain.river.parameters
     (; qlat, qin_average, qin_cumulative) = river_flow_model.variables
-    (; adaptive) = river_flow_model.timestepping
+    (; wave_batch) = river_flow_model.timestepping
     (; dt) = clock
 
     @. qlat = inwater / flow_length
@@ -759,16 +764,14 @@ function update_river_flow_model!(
         floodplain.variables.qin_cumulative .= 0.0
     end
 
-    t = 0.0
-    while t < dt
-        dt_s =
-            adaptive ? stable_timestep(river_flow_model, flow_length, 0.05) :
-            river_flow_model.timestepping.dt_fixed
-        dt_s = check_timestepsize(dt_s, t, dt)
-        river_channel_floodplain_exchange!(river_flow_model, domain.river.parameters, dt_s)
-        kinwave_river_update!(river_flow_model, domain.river, dt_s)
-        update_floodplain_model!(river_flow_model, domain.river, dt_s)
-        t += dt_s
+    # Negative external inflows are limited by the evolving channel storage.
+    if isnothing(wave_batch) || any(<(0.0), river_flow_model.boundary_conditions.external_inflow)
+        route_river_steps!(river_flow_model, domain, dt, nothing, C_NULL)
+    else
+        Libdl.dlopen(wave_batch.path) do handle
+            kernel = Libdl.dlsym(handle, :wave_batch)
+            route_river_steps!(river_flow_model, domain, dt, wave_batch, kernel)
+        end
     end
 
     average_reservoir_vars!(reservoir, dt)
@@ -783,6 +786,28 @@ function update_river_flow_model!(
         @. v_river.q_average = v_river.q_channel_average + v_floodplain.q_average
         @. v_floodplain.qin_average = v_floodplain.qin_cumulative / dt
         @. v_river.qin_average = v_river.qin_average + v_floodplain.qin_average
+    end
+
+    return nothing
+end
+
+function route_river_steps!(river_flow_model, domain, dt, plan, kernel)
+    (; adaptive) = river_flow_model.timestepping
+    (; flow_length) = domain.river.parameters
+    t = 0.0
+    while t < dt
+        dt_s =
+            adaptive ? stable_timestep(river_flow_model, flow_length, 0.05) :
+            river_flow_model.timestepping.dt_fixed
+        dt_s = check_timestepsize(dt_s, t, dt)
+        river_channel_floodplain_exchange!(river_flow_model, domain.river.parameters, dt_s)
+        if isnothing(plan)
+            kinwave_river_update!(river_flow_model, domain.river, dt_s)
+        else
+            batch_river_step!(river_flow_model, domain.river, dt_s, plan, kernel)
+        end
+        update_floodplain_model!(river_flow_model, domain.river, dt_s)
+        t += dt_s
     end
 
     return nothing
