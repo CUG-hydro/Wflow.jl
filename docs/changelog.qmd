@@ -9,6 +9,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+- Add serial SBM calibration windows with cached meteorology, state restoration and spatial horizontal conductivity multipliers.
+
 - Add optional single-threaded SIMD river routing and fixed-substep fusion for
   kinematic waves, with scalar handling of unsupported configurations.
 - Add optional canopy and snow replay for repeated SBM calibration windows.
