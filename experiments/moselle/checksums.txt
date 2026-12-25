@@ -1,0 +1,3 @@
+85b8af5bb12f9bed5ab79ae457705c85009dad75fffb57bc3040f073c1820c88  data/input/forcing-moselle.nc
+aa32e24e05845ad11094d3c712d1f3ccef9785b6fa09487c81dff6b425878969  data/input/instates-moselle.nc
+1079bef47bbac58877799ee546bd894dbb44a42072f0c18c985c85ec61de0c9d  data/input/staticmaps-moselle.nc

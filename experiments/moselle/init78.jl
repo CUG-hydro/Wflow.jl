@@ -1,0 +1,7 @@
+include("base6.jl")
+include("build6.jl")
+include("count6.jl")
+include("after6.jl")
+include("split6.jl")
+v6=Split6(m,16384,4)
+testpath(warm,k,r,v6)

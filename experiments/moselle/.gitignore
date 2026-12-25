@@ -1,0 +1,14 @@
+/data/
+/__pycache__/
+*.so
+/observations.json
+/*.csv
+!/annual6.csv
+!/land_history.csv
+/*.txt
+!/*-LICENSE.txt
+!/checksums.txt
+!/observations_url.txt
+!/land_ratio.txt
+!/river_ratio.txt
+!/land_weights.txt

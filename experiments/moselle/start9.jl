@@ -1,0 +1,10 @@
+include("build9.jl")
+include("vector9.jl")
+include("ssf9.jl")
+include("step9.jl")
+include("testutil9.jl")
+f9=Fast9(m)
+s9=Fast9(m,1)
+z9=Fast9(m,2)
+small9=[merge(e,(days=e.days[1:6],)) for e in es]
+trials78(small9,warm,k,r,(v8,f9,Fast9(m,0;block=8192),Fast9(m,0;block=256)),("v8","vec1024","vec8192","vec256"),"blocks9.csv")

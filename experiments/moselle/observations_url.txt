@@ -1,0 +1,1 @@
+https://hubeau.eaufrance.fr/api/v2/hydrometrie/obs_elab?code_entite=A7930610&grandeur_hydro_elab=QmnJ&date_debut_obs_elab=2000-01-01&date_fin_obs_elab=2000-12-31&size=10000

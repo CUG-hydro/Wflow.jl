@@ -1,0 +1,16 @@
+include("init78.jl")
+try
+    include("build9.jl")
+    include("vector9.jl")
+    include("ssf9.jl")
+    include("step9.jl")
+    include("strict9.jl")
+    include("reuse9.jl")
+    include("route9.jl")
+    include("combined9.jl")
+    include("slim9.jl")
+    include("calibrate9.jl")
+    calibrate9(es,m,v6,get(ENV,"WFLOW_DRAIN","fast"))
+finally
+    W.close_files(m)
+end
