@@ -56,6 +56,20 @@
         b = deepcopy(a)
         Wflow.Libdl.dlopen(plan.path) do handle
             kernel = Wflow.Libdl.dlsym(handle, :wave_batch)
+            chain = Wflow.Libdl.dlsym(handle, :wave_chain; throw_error = false)
+            if !isnothing(chain)
+                c = deepcopy(a)
+                d = deepcopy(a)
+                for _ in 1:24
+                    Wflow.kinwave_river_update!(c, domain, 300.0)
+                end
+                Wflow.batch_river_chain!(d, domain, 300.0, 24, plan, chain)
+                for field in (:q, :qin, :h, :storage, :q_cumulative, :qin_cumulative)
+                    @test getfield(c.variables, field) ≈ getfield(d.variables, field) rtol = 1.0e-12
+                end
+                @test c.boundary_conditions.reservoir.variables.storage ≈
+                    d.boundary_conditions.reservoir.variables.storage
+            end
             for dt in (300.0, 300.0, 150.0)
                 Wflow.kinwave_river_update!(a, domain, dt)
                 Wflow.batch_river_step!(b, domain, dt, plan, kernel)

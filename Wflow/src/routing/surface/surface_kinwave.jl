@@ -460,15 +460,13 @@ function update_overland_flow_model!(
         route_overland_steps!(overland_flow_model, domain, dt, nothing, C_NULL)
     else
         Libdl.dlopen(plan.path) do handle
-            (; adaptive, dt_fixed) = overland_flow_model.timestepping
-            if !adaptive && isinteger(dt_fixed) && dt_fixed > 0 && 2 <= dt / dt_fixed <= 64 &&
-                    iszero(rem(dt, dt_fixed))
-                chain = Libdl.dlsym(handle, :wave_chain; throw_error = false)
-                if !isnothing(chain)
-                    return batch_overland_chain!(
-                        overland_flow_model, domain, dt_fixed, Int(dt / dt_fixed), plan, chain,
-                    )
-                end
+            timing = overland_flow_model.timestepping
+            chain = fixed_chain(handle, timing, dt)
+            if !isnothing(chain)
+                return batch_overland_chain!(
+                    overland_flow_model, domain, timing.dt_fixed,
+                    Int(dt / timing.dt_fixed), plan, chain,
+                )
             end
             kernel = Libdl.dlsym(handle, :wave_batch)
             route_overland_steps!(overland_flow_model, domain, dt, plan, kernel)
@@ -769,6 +767,14 @@ function update_river_flow_model!(
         route_river_steps!(river_flow_model, domain, dt, nothing, C_NULL)
     else
         Libdl.dlopen(wave_batch.path) do handle
+            timing = river_flow_model.timestepping
+            chain = fixed_chain(handle, timing, dt)
+            if !isnothing(chain)
+                return batch_river_chain!(
+                    river_flow_model, domain.river, timing.dt_fixed,
+                    Int(dt / timing.dt_fixed), wave_batch, chain,
+                )
+            end
             kernel = Libdl.dlsym(handle, :wave_batch)
             route_river_steps!(river_flow_model, domain, dt, wave_batch, kernel)
         end

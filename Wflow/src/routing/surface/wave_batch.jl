@@ -127,18 +127,7 @@ function batch_overland_chain!(model, domain, dt, steps, plan::WaveBatchPlan, ke
             for lane in 1:count
                 v = order[rows[start + lane - 1]]
                 width = surface_flow_width[v]
-                area = data[lane + 224]
-                if !iszero(fallback & (UInt32(1) << (lane - 1)))
-                    # An exceptional step invalidates subsequent steps in this lane.
-                    discharge = q[v]
-                    for k in 0:(steps - 1)
-                        discharge, area = kinematic_wave_halley(
-                            data[inflow + 32 * k + lane], discharge, qlat[v], alpha[v],
-                            dt, flow_length[v],
-                        )
-                        data[output + 32 * k + lane] = discharge
-                    end
-                end
+                area = chain_area!(data, fallback, lane, steps, dt, q[v])
                 total = 0.0
                 for k in 0:(steps - 1)
                     discharge = data[output + 32 * k + lane]
@@ -153,6 +142,29 @@ function batch_overland_chain!(model, domain, dt, steps, plan::WaveBatchPlan, ke
                 storage[v] = flow_length[v] * width * h[v]
             end
         end
+    end
+    return nothing
+end
+
+# A failed lane must restart from the original discharge for the entire chain.
+@inline function chain_area!(data, fallback, lane, steps, dt, previous)
+    iszero(fallback & (UInt32(1) << (lane - 1))) && return data[lane + 224]
+    area = 0.0
+    for k in 0:(steps - 1)
+        index = 32 * (8 + k) + lane
+        previous, area = kinematic_wave_halley(
+            data[index], previous, data[lane + 64], data[lane + 96], dt, data[lane + 128],
+        )
+        data[index + 32 * steps] = previous
+    end
+    return area
+end
+
+function fixed_chain(handle, timestepping, dt)
+    (; adaptive, dt_fixed) = timestepping
+    if !adaptive && isinteger(dt_fixed) && dt_fixed > 0 && 2 <= dt / dt_fixed <= 64 &&
+            iszero(rem(dt, dt_fixed))
+        return Libdl.dlsym(handle, :wave_chain; throw_error = false)
     end
     return nothing
 end
