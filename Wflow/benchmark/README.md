@@ -194,3 +194,60 @@ directory cleanup and CSV checks. Compare medians and repeat in reverse
 order to check machine load. The comparison checks CSV bytes and all raw
 NetCDF variable values, dimensions and element types, including restart
 states. File metadata and container layout are excluded.
+
+### Stage timings and repeated calibration windows
+
+Build and export both native libraries as above to time the V9 kernels.
+The scripts use the Moselle configuration and fixed routing steps. Unset
+the library variables to run scalar kernels. All stage times are seconds.
+
+```sh
+pixi run julia -t1 --project=Wflow Wflow/benchmark/sbm_stages.jl "$out/stages"
+pixi run julia -t1 --project=Wflow Wflow/benchmark/sbm_event.jl 10 0 false
+pixi run julia -t1 --project=Wflow Wflow/benchmark/sbm_event.jl 10 0 true
+```
+
+The first stage row includes compilation. The three subsequent rows measure
+31 days. Initialization includes loading static inputs. The output column
+includes daily CSV and NetCDF writes. Final state writing and file closure
+are outside the stage columns. Use sbm_snapshot.jl for complete wall time.
+
+The event arguments are window length, leading spin-up steps and whether to
+reuse snow and canopy outputs. The example alternates the original conductivity
+and a spatial vector of multipliers between 0.7 and 1.3. Both paths skip daily
+file writes and return all river cells. The fresh path rebuilds the model and
+repeats any requested spin-up. The replay path pays those costs once and
+separately reports forcing preparation and first-pass time. The script checks
+all daily mean river discharges and final soil and reservoir storage.
+
+For serial calibration, start at an initialized model or advance it to just
+before the event. A candidate may supply a scalar or one multiplier per land
+cell in Wflow's internal order. The result matrix is overwritten on every call.
+
+```julia
+event = Wflow.SbmEvent(model, 10)
+sites = [1, 3, 5]  # internal river indices, not station IDs
+flows = zeros(10, length(sites))
+Wflow.run_event!(flows, event, sites, 1.0)
+Wflow.run_event!(flows, event, sites, fill(1.1, model.land.soil.n))
+Wflow.reset_event!(event)
+Wflow.close_files(model)
+```
+
+Hold the checkpoint fixed within a candidate batch. Rebuild the event after
+updating initial states or forcing. The method scales the existing exponential
+horizontal conductivity profile, its ratio and the flow limit. It does not
+reinitialize discharge from the new parameters. Water demand is unsupported.
+Memory grows with the number of time steps and cells. Reuse the same model
+serially, and keep a separate model for each concurrent window.
+
+For the throughput test, the first one-candidate run warms up the code.
+The second invocation in the same process evaluates 100 distinct spatial
+conductivity maps over 10 days. It checks finiteness and verifies the original
+hydrograph again after the sweep. The timer includes mapping and collecting
+all river outputs. It excludes initial setup, cache priming and final checks.
+No optimizer, gradients or neural network are timed.
+
+```sh
+pixi run julia -t1 --project=Wflow Wflow/benchmark/sbm_candidates.jl 10 100 true
+```
