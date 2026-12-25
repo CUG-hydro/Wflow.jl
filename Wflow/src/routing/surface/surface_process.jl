@@ -75,6 +75,59 @@ function kinematic_wave(q_in, q_prev, q_lat, alpha, dt, dx)
     end
 end
 
+# Approximate roots of positive normal Float64 values by scaling the biased exponent
+# and mantissa together. Only used to seed Halley iteration, never as a solution.
+@inline function wave_root_seed(value::Float64, reciprocal_degree::Float64)
+    bias = reinterpret(Int64, 1.0)
+    offset = reinterpret(Int64, value) - bias
+    return reinterpret(Float64, bias + trunc(Int64, offset * reciprocal_degree))
+end
+
+"""
+    kinematic_wave_halley(q_in, q_prev, q_lat, alpha, dt, dx)
+
+Solve the same cell balance as `kinematic_wave` for discharge [m³ s⁻¹] and cross
+section [m²]. Use the original solver for small or nonpositive right-hand sides,
+inputs outside the safe seed range, or an unresolved residual after five iterations.
+"""
+function kinematic_wave_halley(q_in, q_prev, q_lat, alpha, dt, dx)
+    if iszero(q_in + q_prev + q_lat)
+        return 0.0, 0.0
+    end
+    dt_dx = dt / dx
+    u_prev = q_prev > 0.0 ? pow(q_prev, 0.2) : 0.0
+    constant_term = dt_dx * q_in + alpha * u_prev * u_prev * u_prev + dt * q_lat
+    if !(constant_term isa Float64 && dt_dx isa Float64 && alpha isa Float64 &&
+            1.0e-12 < constant_term < 1.0e40 && 1.0e-50 < dt_dx < 1.0e50 &&
+            1.0e-50 < alpha < 1.0e50 && dt > 0.0 && q_prev >= 0.0 && q_in >= 0.0)
+        return kinematic_wave(q_in, q_prev, q_lat, alpha, dt, dx)
+    end
+
+    # Each monomial alone gives an upper bound on the positive root u = q^(1/5).
+    u = min(
+        wave_root_seed(constant_term / dt_dx, 0.2),
+        wave_root_seed(constant_term / alpha, 1.0 / 3.0),
+    )
+    for _ in 1:5
+        u3 = u * u * u
+        q = u3 * u * u
+        transport = dt_dx * q
+        crossarea = alpha * u3
+        residual = transport + crossarea - constant_term
+        if abs(residual) <= 8 * eps(Float64) * constant_term
+            if q >= KIN_WAVE_MIN_FLOW
+                return q, crossarea
+            end
+            break
+        end
+        # Halley update scaled by u, using u f′(u) and u² f″(u) / 2.
+        slope = 5 * transport + 3 * crossarea
+        curvature = 10 * transport + 3 * crossarea
+        u *= 1.0 - residual * slope / (slope * slope - residual * curvature)
+    end
+    return kinematic_wave(q_in, q_prev, q_lat, alpha, dt, dx)
+end
+
 "Kinematic wave surface flow rate over the whole network for a single timestep"
 function kin_wave!(q, graph, toposort, q_prev, q_lat, alpha, flow_length, dt)
     for v in toposort

@@ -87,6 +87,7 @@ end
     river_streamorder__min_count::Int = 6
     land_streamorder__min_count::Int = 5
     kinematic_wave__adaptive_time_step_flag::Bool = false
+    kinematic_wave__halley_flag::Bool = false
     river_kinematic_wave__time_step::Float64 = 900.0
     land_kinematic_wave__time_step::Float64 = 3600.0
     subsurface_kinematic_wave__time_step::Float64 = 86400.0

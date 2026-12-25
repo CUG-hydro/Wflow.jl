@@ -57,6 +57,32 @@ end
     @test Wflow.kinematic_wave(0.0, 0.01, -0.01, alpha, dt, dx) == (0.0, 0.0)
 end
 
+@testitem "unit: kinematic_wave_halley" begin
+    for (q_in, q_prev, q_lat, alpha, dt, dx) in (
+            (1.104e-6, 0.0, 1.142e-6, 2.586, 600.0, 1061.375),
+            (10.0, 8.0, -0.001, 1.5, 3600.0, 500.0),
+            (1.0e4, 0.01, 0.1, 0.001, 86400.0, 10.0),
+            (0.0, 1.0, 0.0, 1.0e3, 60.0, 1.0e4),
+        )
+        q, area = Wflow.kinematic_wave_halley(q_in, q_prev, q_lat, alpha, dt, dx)
+        u_prev = q_prev > 0.0 ? Wflow.pow(q_prev, 0.2) : 0.0
+        rhs = dt / dx * q_in + alpha * u_prev * u_prev * u_prev + dt * q_lat
+        @test dt / dx * q + area ≈ rhs rtol = 2.0e-15
+        @test area ≈ alpha * q^0.6 rtol = 5.0e-15
+    end
+
+    for args in (
+            (0.0, 0.0, 0.0, 1.0, 60.0, 10.0),
+            (0.0, 0.01, -0.01, 1.0, 60.0, 10.0),
+            (0.0, 0.01, -1.0, 1.0, 60.0, 10.0),
+            (1.0e-16, 0.0, 0.0, 1.0, 60.0, 10.0),
+            (1.0, 0.0, 0.0, 1.0e30, 60.0, 10.0),
+            (NaN, 1.0, 0.0, 1.0, 60.0, 10.0),
+        )
+        @test isequal(Wflow.kinematic_wave_halley(args...), Wflow.kinematic_wave(args...))
+    end
+end
+
 @testitem "unit: ssf_celerity" begin
     water_table_depth = 0.3
     theta_e = 0.274

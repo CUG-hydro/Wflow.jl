@@ -333,6 +333,16 @@ function kinwave_land_update!(
         domain::DomainLand,
         dt::Float64,
     )
+    solve_wave = overland_flow_model.timestepping.use_halley ? kinematic_wave_halley : kinematic_wave
+    return kinwave_land_update!(overland_flow_model, domain, dt, solve_wave)
+end
+
+function kinwave_land_update!(
+        overland_flow_model::OverlandFlowModel{<:KinematicWave},
+        domain::DomainLand,
+        dt::Float64,
+        solve_wave::F,
+    ) where {F}
     (; order_of_subdomains, order_subdomain, subdomain_indices, upstream_nodes) =
         domain.network
 
@@ -387,7 +397,7 @@ function kinwave_land_update!(
                 end
 
                 q[v], flow_area =
-                    kinematic_wave(qin_eff, q[v], qlat_eff, alpha[v], dt, flow_length[v])
+                    solve_wave(qin_eff, q[v], qlat_eff, alpha[v], dt, flow_length[v])
 
                 # update h (flowing water depth and depression water depth), only if flow
                 # width > 0.0
@@ -566,6 +576,16 @@ function kinwave_river_update!(
         domain::DomainRiver,
         dt::Float64,
     )
+    solve_wave = river_flow_model.timestepping.use_halley ? kinematic_wave_halley : kinematic_wave
+    return kinwave_river_update!(river_flow_model, domain, dt, solve_wave)
+end
+
+function kinwave_river_update!(
+        river_flow_model::RiverFlowModel{<:KinematicWave},
+        domain::DomainRiver,
+        dt::Float64,
+        solve_wave::F,
+    ) where {F}
     (; order_of_subdomains, order_subdomain, subdomain_indices, upstream_nodes) =
         domain.network
 
@@ -607,7 +627,7 @@ function kinwave_river_update!(
                     _inflow += floodplain_water_exchange[v] / flow_length[v]
                 end
 
-                q[v], flow_area = kinematic_wave(
+                q[v], flow_area = solve_wave(
                     qin[v],
                     q[v],
                     qlat[v] + _inflow,

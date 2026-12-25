@@ -80,6 +80,8 @@ floodplain_bottom_surface__slope = "floodplain_slope"
   ([#1102](https://github.com/Deltares/Wflow.jl/pull/1102)).
 
 ### Added
+- Add opt-in Halley iteration for overland and river kinematic waves via
+  `model.kinematic_wave__halley_flag`. Newton iteration remains the default.
 - Add optional analytical drainage for unsaturated SBM layers via
   `model.soil_analytical_drainage__flag`. Explicit substeps remain the default.
 - Support internal timestepping for kinematic wave lateral subsurface flow concept
