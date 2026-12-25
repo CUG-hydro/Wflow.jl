@@ -100,3 +100,44 @@ This checks the overland, river, lateral subsurface, reservoir and soil states
 on the same platform with the same timestep settings. It excludes boundary
 conditions and file output. Use `sbm_run.jl` to compare scalar CSV output
 and end-to-end runtime with the same two projects.
+
+## V9 kernel comparisons
+
+Use the current PR checkout. The optional native kernels target Linux x86-64
+with AVX-512F/DQ and GCC. Vector drainage also needs glibc 2.35+ with libmvec.
+Build locally and use absolute paths to the trusted libraries. The ordinary
+Julia package does not compile or load either library by default.
+
+```sh
+out=$(mktemp -d)
+gcc -O3 -shared -fPIC -ffp-contract=off -funroll-loops Wflow/src/routing/surface/wave_batch.c -o "$out/wave_batch.so"
+gcc -O3 -shared -fPIC -ffp-contract=off Wflow/src/soil/drainage_avx512.c -lmvec -lm -Wl,-z,defs -o "$out/drainage.so"
+export WFLOW_WAVE_LIB="$out/wave_batch.so"
+export WFLOW_DRAINAGE_LIB="$out/drainage.so"
+for mode in analytical drain halley batch v9; do
+    pixi run julia --startup-file=no -t1 --project=Wflow Wflow/benchmark/sbm_run.jl "$mode" 3 "$out/$mode.csv" > "$out/$mode-times.csv"
+done
+python3 Wflow/benchmark/compare_gauges.py "$out/analytical.csv" "$out/drain.csv" "$out/halley.csv" "$out/batch.csv" "$out/v9.csv"
+```
+
+| Benchmark mode | Soil drainage | Overland wave | River wave |
+|---|---|---|---|
+| default | Explicit | Newton | Newton |
+| analytical | Analytical | Newton | Newton |
+| drain | Vector analytical | Newton | Newton |
+| halley | Analytical | Halley | Halley |
+| batch | Analytical | Batched Halley | Halley |
+| v9 | Vector analytical | Batched Halley | Halley |
+
+For regular model runs set `soil_analytical_drainage__flag = true` and/or
+`kinematic_wave__halley_flag = true` under `[model]`. The corresponding
+environment variables request native execution. Unset them for scalar Julia.
+The benchmark isolates the selected libraries, checks eligibility and can
+save the last run's configured scalar CSV to a new file (third argument).
+
+Vector drainage requires four layers with an exponential conductivity profile.
+Batched routing uses a single thread and groups up to 32 independent overland
+cells per call. It retains the adaptive step calculation and the original river
+and reservoir order. Surface depression storage uses the scalar solver.
+Halley uses a different convergence criterion and can change flows. Check
+timings and errors together before choosing a mode for a new basin.
