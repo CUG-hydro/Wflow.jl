@@ -60,13 +60,20 @@ end
 function filter_upstream_nodes(
         graph::SimpleDiGraph{Int},
         vec_logical::Vector{Bool},
-    )::Vector{Vector{Int}}
-    upstream_nodes = Vector{Int}[]
+    )::UpstreamNodes
+    offsets = Int[1]
+    sources = Int[]
+    sizehint!(offsets, nv(graph) + 1)
+    sizehint!(sources, ne(graph))
     for v in topological_sort_by_dfs(graph)
-        ups_nodes = inneighbors(graph, v)
-        push!(upstream_nodes, filter(i -> !vec_logical[i], ups_nodes))
+        for source in inneighbors(graph, v)
+            if !vec_logical[source]
+                push!(sources, source)
+            end
+        end
+        push!(offsets, length(sources) + 1)
     end
-    return upstream_nodes
+    return UpstreamNodes(offsets, sources)
 end
 
 """

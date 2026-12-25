@@ -1,3 +1,23 @@
+@testitem "unit: contiguous upstream rows" begin
+    using Graphs: DiGraph, add_edge!, topological_sort_by_dfs, inneighbors
+
+    graph = DiGraph(5)
+    for (source, target) in ((1, 4), (2, 4), (3, 4), (4, 5))
+        add_edge!(graph, source, target)
+    end
+    excluded = [false, true, false, false, false]
+    packed = Wflow.filter_upstream_nodes(graph, excluded)
+    expected = [
+        filter(i -> !excluded[i], inneighbors(graph, v)) for v in topological_sort_by_dfs(graph)
+    ]
+    @test packed == expected
+    @test all(row -> parent(row) === packed.sources, packed)
+    @test_throws BoundsError packed[0]
+    @test_throws BoundsError packed[length(packed) + 1]
+    @test isempty(Wflow.NetworkLand().upstream_nodes)
+    @test Wflow.NetworkRiver(; upstream_nodes = [[], [1]]).upstream_nodes == [Int[], [1]]
+end
+
 @testitem "unit: split upstream discharge" begin
     q = [0.125, 1.75, 4.0, 1.0e-8]
     fraction = [0.0, 0.3, 1.0, 0.99]

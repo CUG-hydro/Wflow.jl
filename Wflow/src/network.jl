@@ -44,6 +44,38 @@ end
     dst::Vector{Vector{Int}} = Vector{Int}[]
 end
 
+"""
+Upstream node indices in topological order. Store edges contiguously so that
+successive routing cells do not need to chase separate heap allocations.
+Each row is a fixed-length view, including rows for headwaters.
+"""
+struct UpstreamNodes <: AbstractVector{SubArray{Int, 1, Vector{Int}, Tuple{UnitRange{Int}}, true}}
+    offsets::Vector{Int}
+    sources::Vector{Int}
+end
+
+UpstreamNodes() = UpstreamNodes([1], Int[])
+
+function Base.convert(::Type{UpstreamNodes}, rows::AbstractVector{<:AbstractVector})
+    offsets = Int[1]
+    sources = Int[]
+    sizehint!(offsets, length(rows) + 1)
+    for row in rows
+        append!(sources, row)
+        push!(offsets, length(sources) + 1)
+    end
+    return UpstreamNodes(offsets, sources)
+end
+
+Base.convert(::Type{UpstreamNodes}, rows::UpstreamNodes) = rows
+Base.size(rows::UpstreamNodes) = (length(rows.offsets) - 1,)
+Base.IndexStyle(::Type{UpstreamNodes}) = IndexLinear()
+
+@inline function Base.getindex(rows::UpstreamNodes, i::Int)
+    @boundscheck checkbounds(rows, i)
+    return view(rows.sources, rows.offsets[i]:(rows.offsets[i + 1] - 1))
+end
+
 "Struct for storing network information land domain."
 @kwdef struct NetworkLand
     # dimension of 2D model
@@ -77,7 +109,7 @@ end
     # maps `order_subdomain` to traversion order of the complete domain
     subdomain_indices::Vector{Vector{Int}} = Vector{Int}[]
     # upstream nodes (directed graph)
-    upstream_nodes::Vector{Vector{Int}} = Vector{Int}[]
+    upstream_nodes::UpstreamNodes = UpstreamNodes()
 end
 
 """
@@ -204,7 +236,7 @@ end
     # maps `order_subdomain` to traversion order of the complete domain
     subdomain_indices::Vector{Vector{Int}} = Vector{Int}[]
     # upstream nodes (directed graph)
-    upstream_nodes::Vector{Vector{Int}} = Vector{Int}[]
+    upstream_nodes::UpstreamNodes = UpstreamNodes()
 end
 
 """
