@@ -78,3 +78,25 @@ state writing and file closure. The `total_s` column also includes initializatio
 Package loading, temporary directory cleanup and the output checksum are
 outside the timer. Compare medians across runs. The checksum covers only
 the configured scalar CSV, which can differ with analytical drainage.
+
+## Verify routing changes
+
+Use the same checkout and DVC data as above. Compare the routing changes with
+the PR revision immediately before the first V9 routing port. This check is
+separate from timing so that digest computation cannot affect the benchmark.
+
+```sh
+git worktree add --detach ../wflow-before-routing 4cf05c2840799504fa87f8599bb64d3196fe3c6e
+for mode in default analytical; do
+    pixi run julia --startup-file=no -t1 --project=../wflow-before-routing/Wflow Wflow/benchmark/sbm_routing.jl "$mode" > "../before-$mode.csv"
+    pixi run julia --startup-file=no -t1 --project=Wflow Wflow/benchmark/sbm_routing.jl "$mode" > "../after-$mode.csv"
+    diff -u "../before-$mode.csv" "../after-$mode.csv"
+done
+```
+
+Check for 31 daily rows plus the header per file. Each column contains a
+SHA-256 digest of the raw bytes of the component's numeric variable vectors.
+This checks the overland, river, lateral subsurface, reservoir and soil states
+on the same platform with the same timestep settings. It excludes boundary
+conditions and file output. Use `sbm_run.jl` to compare scalar CSV output
+and end-to-end runtime with the same two projects.
