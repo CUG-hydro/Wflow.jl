@@ -170,3 +170,27 @@ event state. Only vary downstream parameters such as horizontal conductivity.
 The cache checks the incoming state and inputs and requires HBV snow without
 glaciers. Budget about 10 MB per cached day for 50,000 cells, plus static
 parameters. Discard the cache when the window or upstream inputs change.
+
+### Fixed-step kernel and output regression
+
+Use the native build above and the same Julia environment for both checkouts.
+Run from the repository root with a fresh output directory. The current script
+uses the same TOML and test data for both projects. Instantiate the older
+project first if its dependencies have not been installed.
+
+```sh
+git worktree add --detach ../before-wave 696c0c9ab7951a10fb702131786641ceda539f8c
+gcc -O3 -shared -fPIC -ffp-contract=off -funroll-loops ../before-wave/Wflow/src/routing/surface/wave_batch.c -o "$out/before.so"
+pixi run julia -t1 --project=Wflow Wflow/benchmark/wave_chain.jl "$out/before.so" "$WFLOW_WAVE_LIB"
+WFLOW_WAVE_LIB="$out/before.so" pixi run julia -t1 --project=../before-wave/Wflow Wflow/benchmark/sbm_snapshot.jl "$out/before" 4 > "$out/before.csv"
+pixi run julia -t1 --project=Wflow Wflow/benchmark/sbm_snapshot.jl "$out/after" 4 > "$out/after.csv"
+pixi run julia -t1 --project=Wflow Wflow/benchmark/compare_outputs.jl "$out/before" "$out/after"
+```
+
+Each process warms up and saves one untimed 31-day output snapshot. The
+subsequent measurements include initialization, forcing, model updates,
+output and file closure. The allocation counter also covers temporary
+directory cleanup and CSV checks. Compare medians and repeat in reverse
+order to check machine load. The comparison checks CSV bytes and all raw
+NetCDF variable values, dimensions and element types, including restart
+states. File metadata and container layout are excluded.

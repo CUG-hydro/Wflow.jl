@@ -4,7 +4,7 @@ using Logging: NullLogger, with_logger
 using SHA: sha256
 using Wflow
 
-function simulate(mode, warmup, save_csv = nothing)
+function simulate(mode, warmup, save_csv = nothing, snapshot_dir = nothing)
     return mktempdir() do dir
         start = time_ns()
         config = Wflow.Config(joinpath(@__DIR__, "..", "test", "sbm_config.toml"))
@@ -29,6 +29,9 @@ function simulate(mode, warmup, save_csv = nothing)
         initialized = time_ns()
         Wflow.run!(model)
         finished = time_ns()
+        if !isnothing(snapshot_dir)
+            cp(dir, snapshot_dir)
+        end
         if mode in ("batch", "v9")
             flow = model.routing.overland_flow
             @assert !isnothing(flow.timestepping.wave_batch) "Wave library unavailable"
