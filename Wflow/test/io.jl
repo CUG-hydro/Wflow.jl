@@ -783,3 +783,31 @@ end
         @test isequal(layered[:, :, 2, 1], T[500 NaN; NaN -100])
     end
 end
+
+@testitem "unit: grid compression applies to ordinary and layered variables" begin
+    using NCDatasets: deflate, variable
+
+    parameters = Dict(
+        "flat" => (; vector = [1.0], unit = Wflow.MM),
+        "layers" => (; vector = [Wflow.SVector(1.0, 2.0)], unit = Wflow.MM),
+    )
+    extra_dim = (; name = "layer", value = [1.0, 2.0])
+    mktempdir() do dir
+        for level in (0, 1)
+            ds = Wflow.setup_grid_netcdf(
+                joinpath(dir, "output_$level.nc"), [1.0, 2.0], [3.0, 4.0], parameters,
+                "standard", "days since 2000-01-01", extra_dim, false; deflatelevel = level,
+            )
+            try
+                for name in keys(parameters)
+                    shuffle, enabled, actual = deflate(variable(ds, name))
+                    @test enabled == (level > 0)
+                    @test shuffle == (level > 0)
+                    @test actual == level
+                end
+            finally
+                close(ds)
+            end
+        end
+    end
+end

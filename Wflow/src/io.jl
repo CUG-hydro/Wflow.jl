@@ -576,6 +576,8 @@ function setup_grid_netcdf(
             name,
             float_type,
             dims;
+            deflatelevel = iszero(deflatelevel) ? nothing : deflatelevel,
+            shuffle = !iszero(deflatelevel),
             attrib = ["_FillValue" => float_type(NaN), "units" => unit_str],
         )
     end

@@ -9,6 +9,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+- Reuse dynamic meteorological input buffers and reduce copies for grid and
+  gauge outputs. Apply the configured NetCDF compression level to gridded
+  variables as well as the time axis. Compression stays off by default.
+
 - Add single-thread SBM event replay for selected river gauges with full-grid
   snow transport and reservoir dependencies. Fuse soil column updates and
   advance narrow sections of the river network across fixed routing substeps.
