@@ -297,6 +297,20 @@ and cache replay. The actual infiltration column includes soil storage updates.
 Other includes recharge, total evaporation, temperature and timer overhead.
 Use the default run for end-to-end timing, since soil timers run once per tile.
 
+For a separate routing breakdown using the same 54 days, run
+
+```sh
+WFLOW_ROUTING_TIMINGS=1 julia -t1 --project=Wflow Wflow/benchmark/sbm_event_stages.jl "$V9/land_ratio.txt"
+```
+
+This requires the fixed-step native wave library. The slope columns measure
+gathering upstream histories, the native solve, scattering results (including
+scalar retries), and remaining slope work. The subsurface columns separate
+the topological sweep from the diagnostics pass and the remaining work.
+Timers run once per batch. Compare overall times using the default run.
+For a code comparison, use the same compiler flags and multiplier file at
+both revisions and check the `sbm_parallel.jl` fingerprints below.
+
 ## Independent flood windows
 
 Use the same native libraries and Moselle DVC inputs as above. The comparison

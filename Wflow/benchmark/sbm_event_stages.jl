@@ -3,9 +3,12 @@
 using Wflow
 using Dates: DateTime
 include("sbm_land_timings.jl")
+include("sbm_routing_timings.jl")
 
 function stage_event!(
         times, flows, event, site, multiplier, land_step = Wflow.update_land_hydrology_model!,
+        ssf_step = Wflow.update_subsurface_flow_model!,
+        slope_step = Wflow.update_overland_flow_model!,
     )
     (; model, inputs, targets, cache) = event
     (; land, routing, domain, config, clock, mass_balance) = model
@@ -35,7 +38,7 @@ function stage_event!(
             Wflow.update_river_storage_stage!(boundary_conditions.river, river_flow)
             boundary_conditions.recharge.variables.rate .= soil.variables.recharge
             Wflow.kh_layered_profile!(soil, subsurface_flow, soil.parameters.kv_profile)
-            Wflow.update_subsurface_flow_model!(subsurface_flow, soil, domain, clock.dt)
+            ssf_step(subsurface_flow, soil, domain, clock.dt)
         end
         times[5] += @elapsed Wflow.update_soil_water_storage!(
             soil, (; runoff, demand, subsurface_flow), clock.dt, step == length(inputs),
@@ -44,7 +47,7 @@ function stage_event!(
             Wflow.update_lateral_inflow!(
                 overland_flow, (; soil, allocation, subsurface_flow), domain, config, clock.dt,
             )
-            Wflow.update_overland_flow_model!(overland_flow, domain.land, clock.dt)
+            slope_step(overland_flow, domain.land, clock.dt)
         end
         times[7] += @elapsed begin
             Wflow.update_lateral_inflow!(
@@ -67,10 +70,14 @@ end
 
 function measure_events(
         events, site, multiplier, reference, land_step = Wflow.update_land_hydrology_model!,
+        ssf_step = Wflow.update_subsurface_flow_model!,
+        slope_step = Wflow.update_overland_flow_model!,
     )
     times = zeros(8)
     for (event, expected) in zip(events, reference)
-        flows = stage_event!(times, similar(expected), event, site, multiplier, land_step)
+        flows = stage_event!(
+            times, similar(expected), event, site, multiplier, land_step, ssf_step, slope_step,
+        )
         @assert isequal(flows, expected)
     end
     return times
@@ -94,6 +101,8 @@ function benchmark_windows(model, multiplier)
     end
     if get(ENV, "WFLOW_LAND_TIMINGS", "0") == "1"
         return measure_land(events, site, multiplier, reference)
+    elseif get(ENV, "WFLOW_ROUTING_TIMINGS", "0") == "1"
+        return measure_routing(events, site, multiplier, reference)
     end
     measure_events(events, site, multiplier, reference)
     println("rep,reset,input,land,subsurface,soil_storage,overland,river,output,total_s")

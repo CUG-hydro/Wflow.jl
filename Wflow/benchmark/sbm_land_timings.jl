@@ -6,10 +6,10 @@ function timed_source(file, name, boundaries)
     signature = "function $name("
     start = first(findfirst(signature, source))
     stop = last(findnext("\nend", source, start))
-    body = replace(source[start:stop], signature => "function timed_$name(ns,")
+    body = replace(source[start:stop], signature => "function timed_$name(bench_ns,")
     for (index, marker) in boundaries
         @assert length(findall(marker, body)) == 1 marker
-        timer = index == 0 ? "" : "ns[$index] += time_ns() - tick\n"
+        timer = index == 0 ? "" : "bench_ns[$index] += time_ns() - tick\n"
         body = replace(body, marker => timer * "tick = time_ns()\n" * marker)
     end
     return body
@@ -34,7 +34,7 @@ function instrument_land()
         (2, "    soil_fraction!("),
         (3, "    update_soil_water_flow!("),
     ])
-    land = replace(land, "    update_soil_water_flow!(" => "    timed_update_soil_water_flow!(ns,")
+    land = replace(land, "    update_soil_water_flow!(" => "    timed_update_soil_water_flow!(bench_ns,")
     Base.include_string(Wflow, soil * "\n" * land)
     return Wflow.timed_update_land_hydrology_model!
 end
