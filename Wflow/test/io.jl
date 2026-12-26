@@ -741,3 +741,45 @@ end
         @test isempty(rolling.buffers)
     end
 end
+
+@testitem "unit: output selections preserve gauge order and layer reductions" begin
+    using Statistics: mean
+
+    for nlayer in (1, 3)
+        values = [Wflow.SVector{nlayer}(ntuple(j -> 0.1 * i + j, nlayer)) for i in 1:33]
+        for layer in 1:nlayer
+            expected = getindex.(values, layer)
+            selected = Wflow.output_layer(values, layer, (; reducer = nothing, map = nothing))
+            @test selected == expected
+            @test Base.mightalias(selected, values)
+            @test Wflow.output_layer(view(values, :), layer, (;)) == expected
+            gauge = Wflow.map_output_reducer(only, [[8], [3], [10]])
+            @test gauge(selected) == expected[[8, 3, 10]]
+            groups = [[5, 7, 10], [15, 12, 1]]
+            @test Wflow.map_output_reducer(mean, groups)(selected) ==
+                [mean(expected[group]) for group in groups]
+            @test_throws ArgumentError Wflow.map_output_reducer(only, groups)(selected)
+            domain = Wflow.output_layer(values, layer, (; reducer = mean, map = nothing))
+            @test domain isa Vector{Float64}
+            @test sum(domain) == sum(expected)
+        end
+    end
+end
+
+@testitem "unit: grid buffer reuse across variables, layers and changing masks" begin
+    dt = 86400.0
+    sel = [CartesianIndex(1, 1), CartesianIndex(2, 2)]
+    for T in (Float32, Float64)
+        buffer = ones(T, 2, 2)
+        grid = zeros(T, 2, 2, 2)
+        layered = zeros(T, 2, 2, 2, 1)
+        data = [Wflow.SVector(1.25, 0.5), Wflow.SVector(0.01, -0.1)]
+        Wflow.write_grid_variable!(buffer, grid, [1.0, 2.0], sel, Wflow.MM, dt, 1)
+        Wflow.write_grid_variable!(buffer, layered, data, sel, Wflow.MM, dt, 1, false)
+        Wflow.write_grid_variable!(buffer, grid, [4.0], sel[2:2], Wflow.MM, dt, 2)
+        @test isequal(grid[:, :, 1], T[1000 NaN; NaN 2000])
+        @test isequal(grid[:, :, 2], T[NaN NaN; NaN 4000])
+        @test isequal(layered[:, :, 1, 1], T[1250 NaN; NaN 10])
+        @test isequal(layered[:, :, 2, 1], T[500 NaN; NaN -100])
+    end
+end

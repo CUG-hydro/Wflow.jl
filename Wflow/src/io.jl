@@ -584,8 +584,9 @@ end
 
 "Add a new time to the unlimited time dimension, and return the index"
 function add_time(ds, time)
-    i = length(ds["time"]) + 1
-    ds["time"][i] = time
+    time_axis = ds["time"]
+    i = length(time_axis) + 1
+    time_axis[i] = time
     return i
 end
 
@@ -975,6 +976,18 @@ function Writer(
     return Writer(; grid_writer, scalar_writer, endstate_writer, csv_writer, extra_dim)
 end
 
+# Point and map reducers only read selected cells. Domain-wide reductions
+# retain the original dense storage and floating-point reduction order.
+function output_layer(vector::Vector{SVector{N, T}}, layer, col) where {N, T}
+    if isbitstype(T) && (isnothing(col.reducer) || !isnothing(col.map))
+        layers = reshape(reinterpret(T, vector), N, length(vector))
+        return view(layers, layer, :)
+    end
+    return getindex.(vector, layer)
+end
+
+output_layer(vector, layer, col) = getindex.(vector, layer)
+
 "Write a new timestep with scalar data to a netCDF file"
 function write_netcdf_timestep(model::AbstractModel, writer::NCWriter{<:NCDataset, <:Dict})
     (; clock) = model
@@ -992,13 +1005,14 @@ function write_netcdf_timestep(model::AbstractModel, writer::NCWriter{<:NCDatase
         elseif elemtype <: SVector
             # check if a layer index is specified in the TOML file
             if !isnothing(layer)
-                v = from_SI(reducer_(getindex.(vector, layer)), unit; dt_val)
+                v = from_SI(reducer_(output_layer(vector, layer, var)), unit; dt_val)
                 output_dataset[name][:, time_index] .= v
             else
                 nlayer = length(first(vector))
+                variable = output_dataset[name]
                 for i in 1:nlayer
-                    v = from_SI(reducer_(getindex.(vector, i)), unit; dt_val)
-                    output_dataset[name][:, i, time_index] .= v
+                    v = from_SI(reducer_(output_layer(vector, i, var)), unit; dt_val)
+                    variable[:, i, time_index] .= v
                 end
             end
         else
@@ -1010,8 +1024,8 @@ end
 
 # Scatter only active cells. Keep conversion in Float64 before rounding to
 # the file precision, just as in the generic missing-aware output path.
-function scatter_grid!(buffer, vector, sel, unit, dt, layer)
-    fill!(buffer, NaN)
+function scatter_grid!(buffer, vector, sel, unit, dt, layer, clear = true)
+    clear && fill!(buffer, NaN)
     temperature = unit == ABSOLUTE_DEGREES
     factor = temperature ? 1.0 : to_SI_factor(unit; dt_val = dt)
     for i in eachindex(sel)
@@ -1021,14 +1035,15 @@ function scatter_grid!(buffer, vector, sel, unit, dt, layer)
     return buffer
 end
 
-function write_grid_variable!(buffer, variable, vector, sel, unit, dt, time_index)
+function write_grid_variable!(buffer, variable, vector, sel, unit, dt, time_index, clear = true)
     if eltype(vector) <: SVector
         for layer in eachindex(first(vector))
-            scatter_grid!(buffer, vector, sel, unit, dt, layer)
+            scatter_grid!(buffer, vector, sel, unit, dt, layer, clear)
             variable[:, :, layer, time_index] = buffer
+            clear = false
         end
     else
-        scatter_grid!(buffer, vector, sel, unit, dt, nothing)
+        scatter_grid!(buffer, vector, sel, unit, dt, nothing, clear)
         variable[:, :, time_index] = buffer
     end
     return nothing
@@ -1041,12 +1056,17 @@ function write_netcdf_timestep(model::AbstractModel, writer::NCWriter{<:NCDatase
 
     time_index = add_time(output_dataset, clock.time)
     if !isnothing(writer.grid_buffer)
+        # All active cells are overwritten. Inactive cells stay NaN as long
+        # as consecutive variables (or layers) use the same index vector.
+        previous_sel = nothing
         for (key, val) in output_map
             sel = active_indices(domain, val.par)
             variable = NCDatasets.variable(output_dataset, key)
             write_grid_variable!(
                 writer.grid_buffer, variable, val.vector, sel, val.unit, clock.dt, time_index,
+                sel !== previous_sel,
             )
+            previous_sel = sel
         end
         return model
     end
@@ -1218,7 +1238,8 @@ function reducer(col, rev_inds, indices, x_nc, y_nc, config, dataset)::Function
             end
             push!(inds[v], ind)
         end
-        return A -> [f(A[inds[id]]) for id in ids]
+        groups = [inds[id] for id in ids]
+        return map_output_reducer(f, groups)
     elseif !isnothing(reducer)
         # reduce over all active cells
         # needs to be behind the map if statement, because it also can use a reducer
@@ -1263,6 +1284,17 @@ function reducer(col, rev_inds, indices, x_nc, y_nc, config, dataset)::Function
     end
 end
 
+# A gauge map normally has one cell per ID. Gather those cells in ID order
+# without materializing one temporary array per gauge. Keep only's error
+# for multiple cells assigned to an ID.
+function map_output_reducer(f::F, groups) where {F}
+    if f === only && all(group -> length(group) == 1, groups)
+        cells = only.(groups)
+        return values -> values[cells]
+    end
+    return values -> [f(values[group]) for group in groups]
+end
+
 function write_csv_row(model::AbstractModel, csv_writer::CSVWriter)
     (; clock) = model
     (; output_path, output_io, output_map, reducer) = csv_writer
@@ -1275,7 +1307,9 @@ function write_csv_row(model::AbstractModel, csv_writer::CSVWriter)
         if eltype(vector) <: SVector
             # indexing is required in case of a SVector and CSV output
             i = only(col.layer)
-            v = reducer_(getindex.(vector, i))
+            v = reducer_(output_layer(vector, i, col))
+        elseif vector isa Vector || isnothing(col.reducer) || !isnothing(col.map)
+            v = reducer_(vector)
         else
             v = reducer_(collect(vector))
         end
