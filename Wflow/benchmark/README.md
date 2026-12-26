@@ -289,3 +289,38 @@ balance and gauge extraction, with no disk writes in the timed loop.
 Each repeat checks the gauge series against ordinary event replay. Compare
 subsurface plus soil_storage to V9's combined subsurface/post-processing
 stage. Reset is separate because the V9 stage counters exclude it.
+
+## Independent flood windows
+
+Use the same native libraries and Moselle DVC inputs as above. The comparison
+uses 54 days at GRDC 9116084, with the same three restart dates and fixed
+substeps as the stage benchmark. Run from the repository root.
+
+```sh
+julia --project=Wflow -t1,2 Wflow/benchmark/sbm_parallel.jl "$V9/land_ratio.txt"
+```
+
+The first pool has one thread, which keeps the serial vectorized routing
+kernels enabled. The second pool supplies two additional workers. The script
+prepares three independent models serially and warms each canopy cache.
+The timed loop restores checkpoints, applies a conductivity map, runs the
+three windows and extracts gauge flows. It excludes compilation, initial
+spin-up, forcing preparation, disk output and neural network training. Omit
+the multiplier file for unit multipliers. Do not run overlapping windows
+on a shared model. Checkpoints and cache buffers must be rebuilt after
+changing the initial trajectory or snow and canopy parameters.
+
+For the historical reference, set V9 to the absolute path of the extracted
+Moselle_Kernel_v9 experiment with the three Moselle files in data/input.
+It has its own Julia 1.11.7 environment, GCC and AVX-512 requirements.
+Run separately so timing runs do not contend for cores.
+
+```sh
+script="$PWD/Wflow/benchmark/sbm_v9_reference.jl"
+(cd "$V9" && julia --project=. -t1 "$script")
+```
+
+The historical script compares Wflow 1.0.4 and Combined9. Both use the same
+preloaded forcing, checkpoint reset and parameter assignment. The current
+branch uses Wflow 1.1 hydrology. Cross-version times compare computational
+cost, not numerical equivalence. Report thread counts with speedups.

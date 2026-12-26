@@ -133,3 +133,48 @@ function run_event!(
     end
     return flows
 end
+
+"""
+    run_events!(flows, events, river_indices, multiplier = 1.0; parallel = true)
+
+Evaluate a single conductivity map across independent SBM windows. Supply one
+output matrix and one separately initialized model per event. Do not share
+mutable state, cache buffers or outputs across events. Prepare events serially
+before running this function. The replay loop performs no NetCDF operations.
+
+With Julia `-t1,2`, one default thread and two interactive threads can work on
+three windows while retaining the single-thread routing kernels. Without
+interactive threads or with `parallel = false`, replay is sequential.
+"""
+function run_events!(
+        flows::AbstractVector, events::AbstractVector{<:SbmEvent},
+        river_indices::AbstractVector{Int}, multiplier::Union{Real, AbstractVector{<:Real}} = 1.0;
+        parallel::Bool = true,
+    )
+    indices = eachindex(flows, events)
+    if !parallel || Threads.nthreads(:interactive) == 0 || length(indices) < 2
+        for idx in indices
+            run_event!(flows[idx], events[idx], river_indices, multiplier)
+        end
+        return flows
+    end
+    for idx in indices
+        for prev in firstindex(events):(idx - 1)
+            if events[idx].model.clock === events[prev].model.clock ||
+                    events[idx].model.land.soil.variables.water_table_depth ===
+                    events[prev].model.land.soil.variables.water_table_depth
+                throw(ArgumentError("parallel events require independent models"))
+            end
+            Base.mightalias(flows[idx], flows[prev]) &&
+                throw(ArgumentError("parallel event outputs must not overlap"))
+        end
+    end
+    @sync for idx in indices
+        if idx == first(indices)
+            Threads.@spawn :default run_event!(flows[idx], events[idx], river_indices, multiplier)
+        else
+            Threads.@spawn :interactive run_event!(flows[idx], events[idx], river_indices, multiplier)
+        end
+    end
+    return flows
+end

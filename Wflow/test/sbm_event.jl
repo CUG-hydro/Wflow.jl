@@ -33,3 +33,37 @@
         end
     end
 end
+
+@testitem "Independent SBM event windows match serial replay" begin
+    mktempdir() do dir
+        events = Wflow.SbmEvent[]
+        try
+            for start in (0, 2)
+                config = Wflow.Config(joinpath(@__DIR__, "sbm_config.toml"))
+                config.dir_output = joinpath(dir, string(start))
+                model = Wflow.Model(config)
+                for _ in 1:start
+                    Wflow.run_timestep!(model; write_model_output = false)
+                end
+                push!(events, Wflow.SbmEvent(model, 2; reuse_canopy = true))
+            end
+            sites = [1, 3, 5]
+            flows = [zeros(2, length(sites)) for _ in events]
+            reference = similar.(flows)
+            for multiplier in (1.0, 0.85)
+                Wflow.run_events!(reference, events, sites, multiplier; parallel = false)
+                Wflow.run_events!(flows, events, sites, multiplier)
+                @test isequal(flows, reference)
+            end
+            @test_throws DimensionMismatch Wflow.run_events!(flows, events[1:1], sites)
+            if Threads.nthreads(:interactive) > 0
+                @test_throws ArgumentError Wflow.run_events!(flows, fill(first(events), 2), sites)
+                @test_throws ArgumentError Wflow.run_events!(fill(first(flows), 2), events, sites)
+            end
+        finally
+            for event in events
+                Wflow.close_files(event.model)
+            end
+        end
+    end
+end
