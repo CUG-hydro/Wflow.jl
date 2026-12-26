@@ -4,9 +4,9 @@ struct WaveBatchPlan
     data::Matrix{Float64}
     history::Vector{Float64}
     chain::Vector{Float64}
+    slots::Vector{Int}
+    capacity::Int
 end
-
-WaveBatchPlan(path, groups, data) = WaveBatchPlan(path, groups, data, Float64[], Float64[])
 
 "Timestepping for river, overland and subsurface flow routing."
 @with_kw struct TimeStepping

@@ -19,6 +19,37 @@ function wave_batches(network::NetworkLand)
     return groups
 end
 
+# A batch gathers every upstream value before writing any outputs. Recycle
+# slots at that boundary, keeping only flows with outstanding downstream uses.
+function chain_slots(network::NetworkLand, groups)
+    (; order, upstream_nodes) = network
+    remaining = zeros(Int, length(order))
+    for sources in upstream_nodes, source in sources
+        remaining[source] += 1
+    end
+    slots = zeros(Int, length(order))
+    free = Int[]
+    capacity = 0
+    for rows in groups, start in 1:32:length(rows)
+        batch = @view rows[start:min(start + 31, end)]
+        for row in batch, source in upstream_nodes[row]
+            remaining[source] -= 1
+            iszero(remaining[source]) && push!(free, slots[source])
+        end
+        for row in batch
+            node = order[row]
+            iszero(remaining[node]) && continue
+            if isempty(free)
+                capacity += 1
+                slots[node] = capacity
+            else
+                slots[node] = pop!(free)
+            end
+        end
+    end
+    return slots, capacity
+end
+
 function wave_batch_plan(network)
     path = get(ENV, "WFLOW_WAVE_LIB", "")
     isempty(path) && return nothing
@@ -27,7 +58,11 @@ function wave_batch_plan(network)
         ccall(Libdl.dlsym(handle, :wave_batch_supported), Cint, ()) != 0
     end
     supported || return nothing
-    return WaveBatchPlan(path, wave_batches(network), Matrix{Float64}(undef, 32, 8))
+    groups = wave_batches(network)
+    slots, capacity = network isa NetworkLand ? chain_slots(network, groups) : (Int[], 0)
+    return WaveBatchPlan(
+        path, groups, Matrix{Float64}(undef, 32, 8), Float64[], Float64[], slots, capacity,
+    )
 end
 
 function batch_overland_step!(model, domain, dt, plan::WaveBatchPlan, kernel::Ptr{Cvoid})
@@ -85,12 +120,13 @@ function batch_overland_chain!(model, domain, dt, steps, plan::WaveBatchPlan, ke
     (; flow_length, surface_flow_width, flow_fraction_to_river) = domain.parameters
     (; order, upstream_nodes) = domain.network
     (; alpha) = model.parameters
-    history = resize!(plan.history, steps * length(q))
+    slots = plan.slots
+    history = resize!(plan.history, steps * plan.capacity)
     data = resize!(plan.chain, 32 * (8 + 2 * steps))
     # The first eight columns have the same layout as wave_batch. Then each
     # substep has one inflow column and one output column, with 32 lanes each.
     output = 32 * (8 + steps)
-    for rows in plan.groups
+    @inbounds for rows in plan.groups
         for start in 1:32:length(rows)
             count = min(32, length(rows) - start + 1)
             for lane in 1:count
@@ -103,7 +139,7 @@ function batch_overland_chain!(model, domain, dt, steps, plan::WaveBatchPlan, ke
                 data[lane + 128] = flow_length[v]
                 data[lane + 160] = q[v] > 0.0 ? pow(q[v], 0.2) : 0.0
                 incoming, transferred = chain_inflow!(
-                    data, lane, history, upstream_nodes[row], flow_fraction_to_river, width,
+                    data, lane, history, slots, upstream_nodes[row], flow_fraction_to_river, width,
                     dt, steps == 12 ? Val(12) : steps,
                 )
                 qin[v] = data[output - 32 + lane]
@@ -117,13 +153,16 @@ function batch_overland_chain!(model, domain, dt, steps, plan::WaveBatchPlan, ke
                 v = order[rows[start + lane - 1]]
                 width = surface_flow_width[v]
                 area = chain_area!(data, fallback, lane, steps, dt, q[v])
+                slot = slots[v]
                 total = 0.0
                 for k in 0:(steps - 1)
                     discharge = data[output + 32 * k + lane]
-                    history[steps * (v - 1) + k + 1] = discharge
+                    if slot != 0
+                        history[steps * (slot - 1) + k + 1] = discharge
+                    end
                     total += discharge * dt
                 end
-                q[v] = history[steps * v]
+                q[v] = data[output + 32 * (steps - 1) + lane]
                 q_cumulative[v] = total
                 if width > 0.0
                     h[v] = area / width
@@ -161,11 +200,11 @@ end
 # A fixed-length vector keeps all substeps of a tributary contiguous. Each
 # component is still accumulated in upstream order. Limit specialization
 # to the common 12-step slope schedule to bound compilation cost.
-@inline function chain_inflow!(data, lane, history, sources, fraction, width, dt, ::Val{N}) where {N}
+@inline function chain_inflow!(data, lane, history, slots, sources, fraction, width, dt, ::Val{N}) where {N}
     continuing = diverted = zero(SVector{N, Float64})
     for source in sources
         share = fraction[source]
-        offset = N * (source - 1)
+        offset = N * (slots[source] - 1)
         flow = SVector{N, Float64}(ntuple(k -> history[offset + k], Val(N)))
         continuing += flow * (1.0 - share)
         diverted += flow * share
@@ -180,12 +219,12 @@ end
     return incoming, transferred
 end
 
-function chain_inflow!(data, lane, history, sources, fraction, width, dt, steps::Int)
+function chain_inflow!(data, lane, history, slots, sources, fraction, width, dt, steps::Int)
     incoming = transferred = 0.0
     for k in 0:(steps - 1)
         continuing = diverted = 0.0
         for source in sources
-            flow = history[steps * (source - 1) + k + 1]
+            flow = history[steps * (slots[source] - 1) + k + 1]
             share = fraction[source]
             continuing += flow * (1.0 - share)
             diverted += flow * share
