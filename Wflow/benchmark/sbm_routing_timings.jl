@@ -22,7 +22,7 @@ function measure_routing(events, site, multiplier, reference)
     ssf = timed_source(file, "update_subsurface_flow_model!", [])
     ssf = replace(ssf, "        kinwave_subsurface_update!(" => "        timed_kinwave_subsurface_update!(bench_ns,")
     event_ssf = timed_source(file, "update_event_subsurface!", [
-        (0, "    for j in eachindex(order, rows)"),
+        (0, "    @inbounds for j in eachindex(order, rows)"),
         (4, "    return nothing"),
     ])
     event_ssf = replace(event_ssf, "return update_subsurface_flow_model!(" =>

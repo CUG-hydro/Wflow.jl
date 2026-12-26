@@ -1362,6 +1362,28 @@ function update_ustorelayerdepth!(soil, zi_prev, water_table_depth, i)
 
     n_unsatlayers_prev = v.n_unsatlayers[i]
     ustorelayerthickness_prev = v.unsaturated_layer_thickness[i]
+
+    # Within the same layer the water table only changes the lowest
+    # unsaturated layer. At its lower boundary, set_layerthickness uses
+    # the depth difference too, even if the stored thickness rounds differently.
+    k = n_unsatlayers_prev
+    if k > 0
+        profile = p.cumulative_layer_depth[i]
+        if profile[k] < water_table_depth <= profile[k + 1]
+            thickness = water_table_depth - profile[k]
+            previous = ustorelayerthickness_prev[k]
+            store = v.unsaturated_layer_depth[i]
+            depth = if water_table_depth < zi_prev
+                (thickness / previous) * store[k]
+            else
+                store[k] + (thickness - previous) * (p.theta_fc[i] - p.theta_r[i])
+            end
+            v.unsaturated_layer_depth[i] = setindex(store, depth, k)
+            v.unsaturated_layer_thickness[i] = setindex(ustorelayerthickness_prev, thickness, k)
+            v.water_table_depth[i] = water_table_depth
+            return nothing
+        end
+    end
     unsaturated_layer_thickness = set_layerthickness(
         water_table_depth,
         p.cumulative_layer_depth[i],

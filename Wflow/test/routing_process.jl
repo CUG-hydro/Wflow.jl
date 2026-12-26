@@ -110,10 +110,49 @@ end
     @test Wflow.kw_ssf_newton_raphson(ssf, constant_term, celerity, dt, dx) ≈
         0.01090947420564454
 
+    # A dry cell with zero celerity produces an indeterminate Newton step.
+    @test Wflow.kw_ssf_newton_raphson(ssf, constant_term, 0.0, dt, dx) ==
+        Wflow.KIN_WAVE_MIN_FLOW
+
     # A negative right-hand side cannot have a positive root.
     for initial in (0.1, Wflow.KIN_WAVE_MIN_FLOW)
         @test Wflow.kw_ssf_newton_raphson(initial, -1.0, celerity, dt, dx) ==
             Wflow.KIN_WAVE_MIN_FLOW
+    end
+end
+
+@testitem "unit: moving water table at unsaturated layer boundaries" begin
+    using StaticArrays: SVector
+
+    # At the boundary, (0.1 + 0.2) - 0.1 rounds differently from 0.2.
+    layers = SVector(0.1, 0.2, 0.5, NaN)
+    profile = SVector(0.0, 0.1, 0.1 + 0.2, 0.8, NaN)
+    parameters = (;
+        cumulative_layer_depth = [profile], actual_layer_thickness = [layers],
+        theta_fc = [0.25], theta_r = [0.05],
+    )
+    start = 0.2
+    initial = Wflow.set_layerthickness(start, profile, layers)
+    for z in (0.0, profile[2], nextfloat(profile[2]), 0.15, start, 0.25,
+            prevfloat(profile[3]), profile[3], nextfloat(profile[3]))
+        variables = (;
+            n_unsatlayers = [2], unsaturated_layer_thickness = [initial],
+            unsaturated_layer_depth = [SVector(0.015, 0.01, 0.0, 0.0)],
+            water_table_depth = [start],
+        )
+        Wflow.update_ustorelayerdepth!((; parameters, variables), start, z, 1)
+        expected = Wflow.set_layerthickness(z, profile, layers)
+        @test isequal(only(variables.unsaturated_layer_thickness), expected)
+        @test only(variables.n_unsatlayers) == Wflow.number_of_active_layers(expected)
+        @test only(variables.water_table_depth) == z
+        depth = if z <= profile[2]
+            0.0
+        elseif z < start
+            (expected[2] / initial[2]) * 0.01
+        else
+            0.01 + (expected[2] - initial[2]) * (0.25 - 0.05)
+        end
+        @test only(variables.unsaturated_layer_depth)[2] == depth
     end
 end
 

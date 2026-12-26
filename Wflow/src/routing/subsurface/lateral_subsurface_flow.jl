@@ -383,11 +383,11 @@ function update_event_subsurface!(
     (; rate) = recharge.variables
     order = only(network.order_subdomain)
     rows = only(network.subdomain_indices)
-    for j in eachindex(order, rows)
+    @inbounds for j in eachindex(order, rows)
         v = order[j]
         q_in, diverted = split_upstream_flow(q, flow_fraction_to_river, network.upstream_nodes[rows[j]])
         flux = 0.0 + check_flux(rate[v] * area[v], ssf, v)
-        q[v], water_table_depth[v], exfilt, _ = kinematic_wave_ssf(
+        q[v], water_table_depth[v], exfilt, _ = @inline kinematic_wave_ssf(
             q_in, q[v], water_table_depth[v], flux, slope[v], specific_yield[v],
             soil_thickness[v], dt, flow_length[v], flow_width[v], q_max[v],
             kh_profile, soil, v,

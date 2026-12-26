@@ -49,6 +49,13 @@ function ssf_celerity(water_table_depth, slope, specific_yield, kh_profile::KhLa
     return celerity
 end
 
+@inline function ssf_newton_step(q, dt_dx, celerity_inv, df, constant_term)
+    f = dt_dx * q + celerity_inv * q - constant_term
+    trial = q - f / df
+    # A NaN trial also falls back to the minimum flow.
+    return ifelse(trial > KIN_WAVE_MIN_FLOW, trial, KIN_WAVE_MIN_FLOW), f
+end
+
 """
 Return kinematic wave subsurface flow `q` for a single cell and timestep using the Newton-
 Raphson method.
@@ -56,29 +63,26 @@ Raphson method.
 function kw_ssf_newton_raphson(q, constant_term, celerity, dt, dx)
     epsilon = 1.0e-12
     max_iters = 3000
-    count = 0
     dt_dx = dt / dx
     celerity_inv = inv(celerity)
     df = dt_dx + celerity_inv
-    older = NaN
-    while true
-        f = dt_dx * q + celerity_inv * q - constant_term
-        previous = q
-        q -= (f / df)
-        if isnan(q)
-            q = 0.0
-        end
-        q = max(q, KIN_WAVE_MIN_FLOW)
-        # A clamped or rounded fixed point repeats exactly, even with a large residual.
-        if q == previous || abs(f) <= epsilon || count >= max_iters
-            break
+    # Start the cycle check only after both previous values exist.
+    older = q
+    previous, f0 = ssf_newton_step(q, dt_dx, celerity_inv, df, constant_term)
+    if abs(f0) <= epsilon || q == previous
+        return previous
+    end
+    for count in 1:max_iters
+        q, f = ssf_newton_step(previous, dt_dx, celerity_inv, df, constant_term)
+        if q == previous || abs(f) <= epsilon
+            return q
         end
         if q == older
             # A two-cycle repeats both residuals until the iteration limit.
             return iseven(max_iters - count) ? q : previous
         end
         older = previous
-        count += 1
+        previous = q
     end
     return q
 end
