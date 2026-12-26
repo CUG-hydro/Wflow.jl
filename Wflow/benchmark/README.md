@@ -463,3 +463,130 @@ The 100-map single-thread sweep took 64.456 s, including rescaling the
 map and extracting the hydrographs. It used the same V9 parameter file
 (SHA-256 `3ebbaa76e393c65c661a4cb250a8278c51ccf328328e4ce5f487297b085da0f7`).
 The sweep measures model evaluation only. It does not train a neural network.
+
+## Six months of daily Moselle I/O
+
+Use the Moselle inputs and the native libraries built above. Run both revisions
+on the same filesystem. The arguments are the parent directory for temporary
+outputs, the number of days, repetitions, whether to measure calibration replay and
+whether to add a level-1 compression trial. Allow at least 1.2 GB of free space
+for 182 days. Set the fourth argument to false to skip the larger in-memory
+replay caches.
+
+```sh
+julia --startup-file=no -t1 --project=Wflow Wflow/benchmark/sbm_io.jl . 182 3 true false
+```
+
+The test starts from the supplied state on 1 January 2000, with the original
+Moselle conductivity map, analytical soil drainage and fixed 7200/3600/86400 s land,
+river and subsurface routing steps. Daily totals use right-hand timestamps
+through 1 July. Ignore the two-day warm-ups. The benchmark alternates run order
+and checks every daily mean river flow at all reaches using `isequal`.
+
+| Mode | Daily files | Final restart | Dynamic input |
+| --- | --- | --- | --- |
+| full | Configured grid and scalar NetCDF plus CSV | Yes | NetCDF |
+| compressed | Same as full with lossless level-1 grid compression | Yes | NetCDF |
+| csv_state | Original CSV including 96 gauges | Yes | NetCDF |
+| memory | None | No | NetCDF |
+| full_replay | None | No | Preloaded |
+| gauge_replay | None | No | Preloaded for GRDC 9116084 |
+
+The file-input modes time initialization, dynamic input (including decoding,
+unit conversion and cyclic input), hydrology with flow extraction, each writer,
+the final restart and file closure. They exclude compilation after warm-up,
+log and configuration archiving, validation and removal of temporary files.
+The host filesystem can cache reads and buffer writes. No forced disk flush
+is added. `step_alloc_bytes` measures cumulative Julia allocations during the
+time loop and restart write. It does not measure live memory or file size.
+
+For repeated evaluations, replay setup and canopy priming are reported once
+along with the sizes of the forcing and canopy caches. Each subsequent replay
+includes restoring the initial state. The gauge run checks its hydrograph
+against the full simulation. Replay also reuses canopy and snow calculations
+and omits intermediate diagnostics. Gauge selection further reduces the domain.
+Rebuild caches if the forcing, initial state or upstream parameters change.
+
+For input-only timings use the same script with each checkout's project.
+This rewinds the clock between trials without advancing the hydrological model.
+
+```sh
+julia -t1 --project=Wflow -e 'include("Wflow/benchmark/sbm_io.jl"); io_input_benchmark(pwd(), 182, 4)'
+```
+
+To compare the files across revisions, run the following command once per
+checkout with different, empty output directories. Use this same benchmark
+script with each project's Wflow package. Then run `compare_outputs.jl` on
+the two directories to verify CSV bytes and every raw NetCDF variable.
+
+```sh
+julia -t1 --project=Wflow -e 'include("Wflow/benchmark/sbm_io.jl"); io_case(mkpath(abspath(only(ARGS))), :full, 182)' after
+julia -t1 --project=Wflow Wflow/benchmark/compare_outputs.jl before after
+```
+
+For a fresh forward simulation that retains the configured CSV and final
+restart, set the output section before creating the model.
+
+```julia
+config.output = Wflow.OutputSection(; csv = config.output.csv)
+```
+
+To evaluate calibration candidates, use the event replay API described above
+and keep the source model open until the last candidate has finished. When
+daily grid fields are needed, run the accepted map on the complete domain
+with the original output configuration.
+
+### Six-month example on one CPU thread
+
+Julia 1.11.7, NCDatasets 0.14.16, Intel Xeon Platinum 8573C, Linux,
+AVX-512 kernels. The three-run series retained the Moselle inputs used in
+the earlier experiments. Forcing and static map MD5 identifiers were
+`5ade037809f99af7bf1c0a9aff769dd6` and `c4b1e16066ae4d3b4a9f1b2c86ac7755`.
+The current DVC files have different coordinate names and storage layouts.
+All times use the same workspace filesystem. This host is shared, so check the individual times
+as well as their median. The first three rows include initialization.
+
+| Mode | Times (s) | Median (s) | Output (MB) |
+| --- | --- | ---: | ---: |
+| full | 22.32, 25.94, 25.12 | 25.12 | 1139.10 |
+| csv_state | 14.88, 17.29, 15.45 | 15.45 | 11.36 |
+| memory | 15.84, 17.05, 15.16 | 15.84 | 0 |
+| full_replay | 7.15, 7.94, 6.92 | 7.15 | 0 |
+| gauge_replay | 2.46, 2.69, 2.33 | 2.46 | 0 |
+
+The replay example used 292 MB of forcing and 1829 MB of canopy/snow cache
+(decimal units, excluding the model and additional gauge buffers). A single
+setup took 0.42 s for model initialization, 3.23 s for preloading and 18.18 s
+for a first full simulation that populated the canopy cache. Projection to
+the selected gauge took another 2.49 s. Timings exclude parameter mapping,
+loss calculation and training.
+
+A separate input-only comparison alternated the original reader from
+`6f78261` with the buffered reader in the same Julia process. It includes
+clock advance, dynamic forcing and cyclic input. The median dropped from
+1.419 s (2.034, 1.556, 1.282, 1.026) to 0.564 s (0.697, 0.514, 0.614, 0.504).
+Allocations dropped from 1207 MB to 50 MB over 182 steps. This measures a
+warm filesystem and excludes computation and output.
+
+In a separate validation run, level-1 compression reduced total output to
+257.26 MB and took 24.51 s including file closure. File size and speed are
+separate trade-offs. Against the unmodified writer, the CSV matched byte
+for byte and all 45 NetCDF variables across the three files matched using
+`isequal` with compression on or off. The CSV and restart in `csv_state`
+also matched the corresponding files from the full run.
+
+A separate comparison switched the original and updated reader and writer
+methods in the same process in the order A B B A A B. Each switch included a
+warm-up. With identical full output and the earlier inputs, original totals
+were 19.32, 23.00 and 19.84 s. Updated totals were 18.23, 19.43 and 25.25 s.
+The total median difference of about 2% was smaller than run-to-run variation.
+Median combined input, writers and closure time went from 9.10 s to 8.06 s.
+Cumulative allocations in the step loop and restart write fell from 2340 MB to
+873 MB. Use the output-mode series above to estimate the effect of omitting
+daily grids. Comparing wall times between separate series can be misleading.
+
+A separate 182-day check used the inputs pinned by the repository's DVC
+manifest `8b115aa3caf1de56c890d1aec6719789.dir`. One warm full run took
+18.27 s and the CSV plus restart run took 12.39 s. All 5,809 daily reach
+series matched between modes. The full run also matched the previous input
+set for all CSV bytes and all raw NetCDF values.
