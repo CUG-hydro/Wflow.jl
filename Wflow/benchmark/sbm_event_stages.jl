@@ -2,8 +2,11 @@
 # (one Float64 per active cell in Wflow order). No simulation output is written.
 using Wflow
 using Dates: DateTime
+include("sbm_land_timings.jl")
 
-function stage_event!(times, flows, event, site, multiplier)
+function stage_event!(
+        times, flows, event, site, multiplier, land_step = Wflow.update_land_hydrology_model!,
+    )
     (; model, inputs, targets, cache) = event
     (; land, routing, domain, config, clock, mass_balance) = model
     (; soil, runoff, allocation, demand) = land
@@ -14,6 +17,7 @@ function stage_event!(times, flows, event, site, multiplier)
     @assert !config.model.land_surface_water_reinfiltration__flag
     times[1] += @elapsed begin
         Wflow.reset_event!(event)
+        cache = Wflow.event_canopy_cache(model, cache)
         subsurface_flow.parameters.horizontal_to_vertical_hydraulic_conductivity_ratio .*= multiplier
         subsurface_flow.parameters.kh_profile.kh_0 .*= multiplier
         subsurface_flow.variables.q_max .*= multiplier
@@ -24,7 +28,7 @@ function stage_event!(times, flows, event, site, multiplier)
             foreach(copyto!, targets, data)
             Wflow.storage_prev!(model, mass_balance)
         end
-        times[3] += @elapsed Wflow.update_land_hydrology_model!(
+        times[3] += @elapsed land_step(
             land, routing, domain, config, clock.dt, cache, clock.time, step == length(inputs),
         )
         times[4] += @elapsed begin
@@ -61,10 +65,12 @@ function stage_event!(times, flows, event, site, multiplier)
     return flows
 end
 
-function measure_events(events, site, multiplier, reference)
+function measure_events(
+        events, site, multiplier, reference, land_step = Wflow.update_land_hydrology_model!,
+    )
     times = zeros(8)
     for (event, expected) in zip(events, reference)
-        flows = stage_event!(times, similar(expected), event, site, multiplier)
+        flows = stage_event!(times, similar(expected), event, site, multiplier, land_step)
         @assert isequal(flows, expected)
     end
     return times
@@ -85,6 +91,9 @@ function benchmark_windows(model, multiplier)
     end
     reference = map(events) do event
         Wflow.run_event!(zeros(length(event.inputs), 1), event, [site], multiplier)
+    end
+    if get(ENV, "WFLOW_LAND_TIMINGS", "0") == "1"
+        return measure_land(events, site, multiplier, reference)
     end
     measure_events(events, site, multiplier, reference)
     println("rep,reset,input,land,subsurface,soil_storage,overland,river,output,total_s")

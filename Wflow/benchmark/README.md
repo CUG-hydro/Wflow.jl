@@ -290,6 +290,13 @@ Each repeat checks the gauge series against ordinary event replay. Compare
 subsurface plus soil_storage to V9's combined subsurface/post-processing
 stage. Reset is separate because the V9 stage counters exclude it.
 
+Set `WFLOW_LAND_TIMINGS=1` on the same command to split the land stage.
+The benchmark inserts timers in private copies of the land and soil functions
+and checks the gauge series on every pass. The canopy column includes snow
+and cache replay. The actual infiltration column includes soil storage updates.
+Other includes recharge, total evaporation, temperature and timer overhead.
+Use the default run for end-to-end timing, since soil timers run once per tile.
+
 ## Independent flood windows
 
 Use the same native libraries and Moselle DVC inputs as above. The comparison
