@@ -665,3 +665,79 @@ end
         @test count(isnan, buffer) == 3
     end
 end
+
+@testitem "unit: meteorological forcing buffers" begin
+    using Dates: Hour
+    using NCDatasets: NCDataset, defDim, defVar
+    using Statistics: mean
+
+    mktempdir() do dir
+        paths = [joinpath(dir, "part$i.nc") for i in 1:2]
+        for (i, path) in enumerate(paths)
+            NCDataset(path, "c") do ds
+                defDim(ds, "x", 3)
+                defDim(ds, "y", 2)
+                defDim(ds, "time", 2)
+                defVar(ds, "x", Float64, ("x",))[:] = i == 1 ? [1, 2, 3] : [3, 2, 1]
+                defVar(ds, "y", Float64, ("y",))[:] = [2, 1]
+                defVar(
+                    ds, "time", Float64, ("time",);
+                    attrib = ["units" => "days since 2000-01-01"],
+                )[:] = [2i - 1, 2i]
+                dims = i == 1 ? ("x", "y", "time") : ("y", "x", "time")
+                field = defVar(ds, "met", Float32, dims; fillvalue = -999.0f0)
+                field[:, :, :] = reshape(collect(Float32, 1:12) .+ i, size(field))
+                field[1, 1, 2] = missing
+                defVar(ds, "other", Float32, ("time", "x", "y"))
+            end
+        end
+
+        rolling, times = Wflow.RollingDataset(reverse(paths))
+        try
+            @test Wflow.forcing_time_index(times, times[1] + Hour(6)) == 2
+            @test_throws DomainError Wflow.forcing_time_index(times, times[1] - Hour(1))
+            @test_throws DomainError Wflow.forcing_time_index(times, times[end] + Hour(1))
+            @test isnothing(Wflow.forcing_buffer(rolling.dataset, "other"))
+            var = Wflow.InputEntry(;
+                netcdf_variable_name = "met", scale = [1 / 24], offset = [-1.7],
+            )
+            dt = 3600.0
+            for index in (1, 2, 3, 4, 1)
+                old_file = rolling.file_index
+                ds, local_index = Wflow.dataset_index!(rolling, index)
+                if old_file != rolling.file_index
+                    @test isempty(rolling.buffers)
+                end
+                buffer = get!(rolling.buffers, "met") do
+                    Wflow.forcing_buffer(ds, "met")
+                end
+                @test !isnothing(buffer)
+                for par in (Wflow.mover_params..., "atmosphere_air__temperature")
+                    meta = Wflow.get_metadata(par, Wflow.LandHydrologySBM)
+                    reference = Wflow.get_at(ds, var, meta, local_index, dt)
+                    sel = findall(!ismissing, reference)
+                    move = par in Wflow.mover_params
+                    coverage = move ? [sel[1:2]] : nothing
+                    reservoir = move ? zeros(1) : nothing
+                    actual = Wflow.read_meteorology!(
+                        buffer, local_index, var, meta, dt, times[index], sel, coverage, reservoir,
+                    )
+                    if move
+                        @test only(reservoir) === mean(reference[only(coverage)])
+                        reference[only(coverage)] .= 0
+                    end
+                    @test isequal(actual, reference[sel])
+                    if local_index == 2
+                        @test_throws ArgumentError Wflow.read_meteorology!(
+                            buffer, local_index, var, meta, dt, times[index],
+                            findall(ismissing, reference), nothing, nothing,
+                        )
+                    end
+                end
+            end
+        finally
+            close(rolling)
+        end
+        @test isempty(rolling.buffers)
+    end
+end
