@@ -1010,46 +1010,38 @@ function transpiration!(soil_model::SbmSoilModel, dt::Float64, cells = 1:soil_mo
         # compute sum of root fraction in unsaturated soil layers and adapt root fraction
         # lowest unsaturated soil layer if water table depth intersects the unsaturated root
         # zone
-        sum_rootfraction_unsat = 0.0
-        rootfraction_unsat_lowest = 0.0
-        for k in 1:v.n_unsatlayers[i]
-            # the root fraction is valid for the root length in a soil layer, if zi decreases
-            # the root length the root fraction needs to be adapted
-            if k == v.n_unsatlayers[i] && v.water_table_depth[i] < rooting_depth[i]
-                rootlength = min(
-                    p.actual_layer_thickness[i][k],
-                    rooting_depth[i] - p.cumulative_layer_depth[i][k],
-                )
-                rootfraction_unsat =
-                    p.rootfraction[i][k] *
-                    (v.unsaturated_layer_thickness[i][k] / rootlength)
-            else
-                rootfraction_unsat = p.rootfraction[i][k]
+        n = v.n_unsatlayers[i]
+        roots = p.rootfraction[i]
+        thickness = v.unsaturated_layer_thickness[i]
+        lowest = 0.0
+        total = 0.0
+        if n > 0
+            for k in 1:(n - 1)
+                total += roots[k]
             end
-            sum_rootfraction_unsat += rootfraction_unsat
-
-            # rootfraction lowest unsaturated layer
-            rootfraction_unsat_lowest = rootfraction_unsat
+            lowest = roots[n]
+            if v.water_table_depth[i] < rooting_depth[i]
+                rootlength = min(
+                    p.actual_layer_thickness[i][n],
+                    rooting_depth[i] - p.cumulative_layer_depth[i][n],
+                )
+                lowest *= thickness[n] / rootlength
+            end
+            total += lowest
         end
 
+        scale = n > 0 ? max(1.0 / total, 1.0) : 0.0
         actevapustore = 0.0
-        for k in 1:v.n_unsatlayers[i]
-            # scale rootfraction soil layer unsaturated zone based on sum of rootfraction in
-            # unsaturated zone
-            if k < v.n_unsatlayers[i]
-                rootfraction_unsat = p.rootfraction[i][k]
-            else
-                rootfraction_unsat = rootfraction_unsat_lowest
-            end
-            rootfraction_unsat_scaled =
-                rooting_depth[i] > 0.0 ?
-                max((1.0 / sum_rootfraction_unsat), 1.0) * rootfraction_unsat : 0.0
+        for k in eachindex(storage)
+            k > n && break
+            fraction = k < n ? roots[k] : lowest
+            rootfraction_unsat_scaled = rooting_depth[i] > 0.0 ? scale * fraction : 0.0
             # A layer without roots cannot contribute to uptake at any water potential.
             if iszero(rootfraction_unsat_scaled) && storage[k] >= 0.0
                 continue
             end
             volumetric_water_content = max(
-                storage[k] / v.unsaturated_layer_thickness[i][k],
+                storage[k] / thickness[k],
                 1.0e-7,
             )
             head = head_brooks_corey(
@@ -1072,7 +1064,7 @@ function transpiration!(soil_model::SbmSoilModel, dt::Float64, cells = 1:soil_mo
                 max(
                     0.0,
                     (rooting_depth[i] - p.cumulative_layer_depth[i][k]) /
-                        v.unsaturated_layer_thickness[i][k],
+                        thickness[k],
                 ),
             )
             maxextr = storage[k] * availcap / dt
