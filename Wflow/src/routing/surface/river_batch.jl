@@ -82,9 +82,109 @@ function batch_river_step!(model, domain, dt, plan::WaveBatchPlan, kernel::Ptr{C
     return nothing
 end
 
+# Only a narrow, reservoir-free tail benefits from diagonals. Elsewhere
+# there are already enough independent reaches in a single level.
+function river_front_start(groups, network, reservoir)
+    first = length(groups) + 1
+    for level in length(groups):-1:1
+        rows = groups[level]
+        length(rows) > 8 && break
+        if !isnothing(reservoir)
+            for row in rows
+                v = network.order[row]
+                iszero(network.reservoir_indices[v]) || return first
+            end
+        end
+        first = level
+    end
+    return first
+end
+
+# Buffer the downstream segment separately. Until all steps have succeeded,
+# only scratch history has been changed, so a retry can replay by level.
+function river_front!(model, domain, dt, steps, plan, first, kernel)
+    (; q, h, qin, qlat, storage, q_cumulative, qin_cumulative) = model.variables
+    (; flow_length, flow_width) = domain.parameters
+    (; order, upstream_nodes, graph, reservoir_indices) = domain.network
+    (; reservoir, external_inflow, abstraction) = model.boundary_conditions
+    (; alpha) = model.parameters
+    (; groups, history) = plan
+    levels = length(groups) - first + 1
+    levels < steps && return false
+    n = sources = 0
+    for level in first:length(groups), row in groups[level]
+        n += 1
+        sources = max(sources, length(upstream_nodes[row]))
+    end
+    n == 0 && return false
+    # A reservoir feeding this segment contributes one final source.
+    sources += !isnothing(reservoir)
+    sources > 8 && return false
+    # River plans have no overland history slots. Reuse that scratch space
+    # for zero-based level offsets, level, destination and source columns.
+    base = levels + 1
+    topo = resize!(plan.slots, base + n * (2 + sources))
+    data = resize!(plan.chain, max(length(plan.chain), 9 * n))
+    i = 0
+    @inbounds for level in first:length(groups)
+        topo[level - first + 1] = i
+        for row in groups[level]
+            i += 1
+            v = order[row]
+            topo[base + i] = level - first
+            topo[base + n + i] = v - 1
+            column = 2
+            for source in upstream_nodes[row]
+                topo[base + column * n + i] = source - 1
+                column += 1
+            end
+            if !isnothing(reservoir)
+                for source in inneighbors(graph, v)
+                    if !iszero(reservoir_indices[source])
+                        topo[base + column * n + i] = source - 1
+                        column += 1
+                        break
+                    end
+                end
+            end
+            for pad in column:(1 + sources)
+                topo[base + pad * n + i] = -1
+            end
+            dx = flow_length[v]
+            data[i] = q[v]
+            data[n + i] = qlat[v] + (external_inflow[v] / dx - abstraction[v] / dx)
+            data[2n + i] = alpha[v]
+            data[3n + i] = dx > 0.0 ? dt / dx : 0.0
+            data[4n + i] = q[v] > 0.0 ? pow(q[v], 0.2) : 0.0
+            data[6n + i] = data[8n + i] = 0.0
+        end
+    end
+    topo[base] = n
+    failed = ccall(
+        kernel, Cint,
+        (Ptr{Cdouble}, Ptr{Int64}, Ptr{Int64}, Ptr{Cdouble}, Cint, Cint, Cint, Cdouble),
+        data, topo, pointer(topo, base + 1), history, levels, sources, steps, dt,
+    )
+    !iszero(failed) && return false
+    @inbounds for row in 1:n
+        v = topo[base + n + row] + 1
+        area = data[5n + row]
+        q[v] = data[row]
+        qin[v] = data[7n + row]
+        qin_cumulative[v] = data[6n + row]
+        q_cumulative[v] = data[8n + row]
+        h[v] = area / flow_width[v]
+        storage[v] = flow_length[v] * area
+    end
+    return true
+end
+
 # Keep channel discharge in q and store the downstream release in history.
 # Linked reservoirs and shared outlets are excluded by river_batch_plan.
-function batch_river_chain!(model, domain, dt, steps, plan::WaveBatchPlan, kernel::Ptr{Cvoid})
+function batch_river_chain!(
+        model, domain, dt, steps, plan::WaveBatchPlan, kernel::Ptr{Cvoid},
+        front::Ptr{Cvoid} = C_NULL,
+    )
     (; q, h, qin, qlat, storage, q_cumulative, qin_cumulative) = model.variables
     (; flow_length, flow_width) = domain.parameters
     (; order, upstream_nodes, graph, reservoir_indices) = domain.network
@@ -93,7 +193,12 @@ function batch_river_chain!(model, domain, dt, steps, plan::WaveBatchPlan, kerne
     history = resize!(plan.history, steps * length(q))
     data = resize!(plan.chain, 32 * (8 + 2 * steps))
     output = 32 * (8 + steps)
-    for rows in plan.groups
+    first = front == C_NULL || sizeof(Int) != 8 ? 0 :
+        river_front_start(plan.groups, domain.network, reservoir)
+    @inbounds for (level, rows) in pairs(plan.groups)
+        if level == first && river_front!(model, domain, dt, steps, plan, first, front)
+            return nothing
+        end
         for start in 1:32:length(rows)
             count = min(32, length(rows) - start + 1)
             for lane in 1:count

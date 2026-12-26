@@ -83,3 +83,65 @@
         end
     end
 end
+
+@testitem "unit: river diagonal sweep and late fallback" begin
+    using Graphs: DiGraph, add_edge!
+
+    # Two tributaries join at 35, followed by a long serial channel.
+    n = 83
+    graph = DiGraph(n)
+    rows = [Int[] for _ in 1:n]
+    for node in 3:n
+        sources = node == 35 ? [34, 33] : [node <= 34 ? node - 2 : node - 1]
+        rows[node] = sources
+        for source in sources
+            add_edge!(graph, source, node)
+        end
+    end
+    network = Wflow.NetworkRiver(; graph, order = collect(1:n), upstream_nodes = rows)
+    groups = Wflow.wave_batches(network)
+    @test Wflow.river_front_start(groups, network, nothing) == 1
+    plan = Wflow.river_batch_plan(network, nothing)
+    if !isnothing(plan)
+        domain = Wflow.DomainRiver(;
+            network,
+            parameters = Wflow.RiverParameters(;
+                flow_width = fill(90.0, n), flow_length = fill(1000.0, n),
+            ),
+        )
+        model = Wflow.RiverFlowModel(;
+            routing_method = Wflow.KinematicWave(),
+            timestepping = Wflow.TimeStepping(; use_halley = true),
+            boundary_conditions = Wflow.RiverFlowBC(; n, reservoir = nothing),
+            parameters = Wflow.RiverFlowParameters(;
+                flow = Wflow.ManningFlowParameters(fill(0.03, n), fill(0.01, n), fill(91.0, n)),
+                bankfull_depth = ones(n), bankfull_storage = fill(9.0e4, n),
+            ),
+            variables = Wflow.RiverFlowVariables(; n, q = fill(0.5, n), qlat = fill(0.001, n)),
+            allocation = Wflow.NoAllocationRiverModel(n), floodplain = nothing,
+        )
+        Wflow.Libdl.dlopen(plan.path) do handle
+            front = Wflow.Libdl.dlsym(handle, :wave_front; throw_error = false)
+            chain = Wflow.Libdl.dlsym(handle, :wave_chain; throw_error = false)
+            if !isnothing(front) && !isnothing(chain) && sizeof(Int) == 8
+                for steps in (3, 24, 64), retry in (false, true)
+                    a = deepcopy(model)
+                    retry && (a.parameters.alpha[end] = 1.0e-53)
+                    b = deepcopy(a)
+                    Wflow.batch_river_chain!(a, domain, 300.0, steps, plan, chain, C_NULL)
+                    reference = copy(plan.history)
+                    fill!(plan.history, NaN)
+                    @test Wflow.river_front!(b, domain, 300.0, steps, plan, 1, front) == !retry
+                    if retry
+                        @test b.variables.q == model.variables.q
+                        Wflow.batch_river_chain!(b, domain, 300.0, steps, plan, chain, front)
+                    end
+                    @test isequal(reference, plan.history)
+                    for field in (:q, :qin, :h, :storage, :q_cumulative, :qin_cumulative)
+                        @test isequal(getfield(a.variables, field), getfield(b.variables, field))
+                    end
+                end
+            end
+        end
+    end
+end

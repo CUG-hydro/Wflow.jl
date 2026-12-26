@@ -97,6 +97,26 @@ WAVE_TARGET uint32_t wave_batch(double *data, int n, double dt) {
     return solve(data, n, dt, 1);
 }
 
+// One Halley iteration shared by the fixed-step and diagonal kernels.
+// Preserve accepted values independently as other lanes keep iterating.
+WAVE_TARGET static inline __attribute__((always_inline)) __mmask8
+chain_step(Vec *u, Vec a, Vec d, Vec c, Vec *q, Vec *area, Vec *up, __mmask8 active) {
+    Vec x = *u, x3 = x*x*x, flow = x3*x*x;
+    Vec p = d*flow, v = a*x3, f = p+v-c;
+    __mmask8 ok = active & ge(flow, splat(1e-30))
+        & ge(splat(8.0 * DBL_EPSILON)*c, _mm512_abs_pd(f));
+    *q = _mm512_mask_mov_pd(*q, ok, flow);
+    *area = _mm512_mask_mov_pd(*area, ok, v);
+    *up = _mm512_mask_mov_pd(*up, ok, x);
+    active &= ~ok;
+    if (active) {
+        Vec h = splat(5.0)*p + splat(3.0)*v;
+        Vec den = h*h - f*(splat(10.0)*p + splat(3.0)*v);
+        *u *= splat(1.0) - _mm512_maskz_div_pd(active, f*h, den);
+    }
+    return active;
+}
+
 // Advance independent eight-lane vectors together so divide latency in one
 // Halley solve can overlap the others. The group count is a compile-time
 // constant to keep the inner loops unrolled.
@@ -135,6 +155,7 @@ chain_groups(double *data, int n, double dt, int steps, int groups) {
             pending[g] = wet | (lanes[g] & ~valid);
             c[g] = d[g]*in + a[g]*up[g]*up[g]*up[g] + time*lat[g];
             active[g] = wet & allowed[g] & gt(c[g], splat(1e-12)) & gt(splat(1e40), c[g]);
+            pending[g] &= ~active[g];
             any |= active[g];
             q[g] = area[g] = up[g] = zero;
         }
@@ -152,25 +173,14 @@ chain_groups(double *data, int n, double dt, int steps, int groups) {
                 any = 0;
                 for (int g = 0; g < groups; ++g) {
                     if (!active[g]) continue;
-                    Vec x = u[g], x3 = x*x*x, flow = x3*x*x;
-                    Vec p = d[g]*flow, t = a[g]*x3, f = p+t-c[g];
-                    __mmask8 ok = active[g] & ge(flow, splat(1e-30))
-                        & ge(splat(8.0 * DBL_EPSILON)*c[g], _mm512_abs_pd(f));
-                    q[g] = _mm512_mask_mov_pd(q[g], ok, flow);
-                    area[g] = _mm512_mask_mov_pd(area[g], ok, t);
-                    up[g] = _mm512_mask_mov_pd(up[g], ok, x);
-                    pending[g] &= ~ok;
-                    active[g] &= ~ok;
+                    active[g] = chain_step(&u[g], a[g], d[g], c[g], &q[g], &area[g],
+                                           &up[g], active[g]);
                     any |= active[g];
-                    if (!active[g]) continue;
-                    Vec h = splat(5.0)*p + splat(3.0)*t;
-                    Vec den = h*h - f*(splat(10.0)*p + splat(3.0)*t);
-                    u[g] *= one - _mm512_maskz_div_pd(active[g], f*h, den);
                 }
             }
         }
         for (int g = 0; g < groups; ++g) {
-            fallback |= (uint32_t)pending[g] << (8*g);
+            fallback |= (uint32_t)(pending[g] | active[g]) << (8*g);
             _mm512_mask_storeu_pd(data + 8*g + 32*(8+steps+k), lanes[g], q[g]);
         }
     }
@@ -257,4 +267,105 @@ WAVE_TARGET uint32_t wave_chain(double *data, int n, double dt, int steps) {
         return 0;
     }
     return chain_groups(data, n, dt, steps, 4);
+}
+
+// Advance one diagonal of the graph x time grid. The rows for a diagonal
+// are contiguous in level order. A reach at level L computes step t-L,
+// so its upstream histories through that step were completed earlier.
+WAVE_TARGET static inline __attribute__((always_inline)) int
+front_rows(double *data, const int64_t *topo, double *history, int64_t n, int sources,
+           int steps, int t, double dt, int count, int groups) {
+    const Vec zero = splat(0.0), one = splat(1.0), time = splat(dt);
+    Vec a[4], d[4], c[4], u[4], q[4], area[4], up[4];
+    __mmask8 lanes[4], active[4];
+    __m512i dest[4];
+    int any = 0;
+    for (int g = 0; g < groups; ++g) {
+        const int left = count - 8*g;
+        lanes[g] = left >= 8 ? 0xff : (1u << left) - 1u;
+        double *row = data + 8*g;
+        const int64_t *map = topo + 8*g;
+        const __m512i step = _mm512_sub_epi64(_mm512_set1_epi64(t),
+            _mm512_maskz_loadu_epi64(lanes[g], map));
+        const __m512i stride = _mm512_set1_epi64(steps);
+        dest[g] = _mm512_add_epi64(step, _mm512_mullo_epi64(stride,
+            _mm512_maskz_loadu_epi64(lanes[g], map+n)));
+        Vec in = zero;
+        for (int s = 0; s < sources; ++s) {
+            __m512i src = _mm512_maskz_loadu_epi64(lanes[g], map+(2+s)*n);
+            __mmask8 present = lanes[g] & _mm512_cmpge_epi64_mask(src, _mm512_setzero_si512());
+            if (!present) break;
+            __m512i offset = _mm512_add_epi64(step, _mm512_mullo_epi64(stride, src));
+            in += _mm512_mask_i64gather_pd(zero, present, offset, history, 8);
+        }
+        Vec prev = _mm512_maskz_loadu_pd(lanes[g], row);
+        Vec lat = _mm512_maskz_loadu_pd(lanes[g], row+n);
+        a[g] = _mm512_maskz_loadu_pd(lanes[g], row+2*n);
+        d[g] = _mm512_maskz_loadu_pd(lanes[g], row+3*n);
+        Vec root = _mm512_maskz_loadu_pd(lanes[g], row+4*n);
+        if (lanes[g] & ~(ge(in, zero) & ge(prev, zero))) return 1;
+        active[g] = lanes[g] & ~eq(in + prev + lat, zero);
+        c[g] = d[g]*in + a[g]*root*root*root + time*lat;
+        if (active[g] & ~(gt(c[g], splat(1e-12)) & gt(splat(1e40), c[g])
+                & gt(d[g], splat(1e-50)) & gt(splat(1e50), d[g])
+                & gt(a[g], splat(1e-50)) & gt(splat(1e50), a[g]))) return 1;
+        Vec total = _mm512_maskz_loadu_pd(lanes[g], row+6*n);
+        _mm512_mask_storeu_pd(row+6*n, lanes[g], total+in*time);
+        _mm512_mask_storeu_pd(row+7*n, lanes[g], in);
+        q[g] = area[g] = up[g] = zero;
+        u[g] = _mm512_min_pd(
+            seed(_mm512_mask_div_pd(one, active[g], c[g], d[g]), 0.2),
+            seed(_mm512_mask_div_pd(one, active[g], c[g], a[g]), 1.0 / 3.0));
+        any |= active[g];
+    }
+    for (int j = 0; j < 5 && any; ++j) {
+        any = 0;
+        for (int g = 0; g < groups; ++g) {
+            if (!active[g]) continue;
+            active[g] = chain_step(&u[g], a[g], d[g], c[g], &q[g], &area[g],
+                                   &up[g], active[g]);
+            any |= active[g];
+        }
+    }
+    if (any) return 1;
+    for (int g = 0; g < groups; ++g) {
+        double *row = data + 8*g;
+        _mm512_mask_i64scatter_pd(history, lanes[g], dest[g], q[g], 8);
+        _mm512_mask_storeu_pd(row, lanes[g], q[g]);
+        _mm512_mask_storeu_pd(row+4*n, lanes[g], up[g]);
+        _mm512_mask_storeu_pd(row+5*n, lanes[g], area[g]);
+        Vec total = _mm512_maskz_loadu_pd(lanes[g], row+8*n);
+        _mm512_mask_storeu_pd(row+8*n, lanes[g], total+q[g]*time);
+    }
+    return 0;
+}
+
+// The caller provides a reservoir-free segment and scratch state. Packed
+// columns hold q, qlat, alpha, dt/dx, fifth root, area, integrated inflow,
+// last inflow and integrated discharge. Topology columns are level, node
+// and upstream nodes (zero-based with -1 padding). History is indexed by
+// node * steps + step, including already completed upstream segments. If any
+// substep needs scalar replay, discard the entire segment and retry by level.
+WAVE_TARGET int wave_front(double *data, const int64_t *offsets, const int64_t *topo,
+                          double *history, int levels, int sources, int steps, double dt) {
+    if (levels < 1 || steps < 2 || steps > 64 || !(dt > 0.0)) return 1;
+    const int64_t n = offsets[levels];
+    for (int t = 0; t < levels+steps-1; ++t) {
+        const int lo = t+1 > steps ? t+1-steps : 0;
+        const int hi = t+1 < levels ? t+1 : levels;
+        for (int64_t i = offsets[lo]; i < offsets[hi]; i += 32) {
+            int count = offsets[hi]-i < 32 ? offsets[hi]-i : 32;
+            int failed;
+            if (count <= 8)
+                failed = front_rows(data+i, topo+i, history, n, sources, steps, t, dt, count, 1);
+            else if (count <= 16)
+                failed = front_rows(data+i, topo+i, history, n, sources, steps, t, dt, count, 2);
+            else if (count <= 24)
+                failed = front_rows(data+i, topo+i, history, n, sources, steps, t, dt, count, 3);
+            else
+                failed = front_rows(data+i, topo+i, history, n, sources, steps, t, dt, count, 4);
+            if (failed) return 1;
+        }
+    }
+    return 0;
 }

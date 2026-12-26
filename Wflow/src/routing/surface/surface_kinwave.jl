@@ -770,9 +770,10 @@ function update_river_flow_model!(
             timing = river_flow_model.timestepping
             chain = fixed_chain(handle, timing, dt)
             if !isnothing(chain)
+                front = Libdl.dlsym(handle, :wave_front; throw_error = false)
                 return batch_river_chain!(
                     river_flow_model, domain.river, timing.dt_fixed,
-                    Int(dt / timing.dt_fixed), wave_batch, chain,
+                    Int(dt / timing.dt_fixed), wave_batch, chain, something(front, C_NULL),
                 )
             end
             kernel = Libdl.dlsym(handle, :wave_batch)
