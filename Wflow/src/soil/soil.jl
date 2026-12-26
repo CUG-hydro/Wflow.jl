@@ -928,6 +928,39 @@ function unsaturated_zone_flow!(
     return nothing
 end
 
+@inline function column_soil_evaporation(v, p, i, storage, potential_soilevaporation, dt)
+    # First calculate the evaporation of unsaturated storage into the
+    # atmosphere from the upper layer.
+    soilevapunsat = soil_evaporation_unsaturated_store(
+        potential_soilevaporation,
+        storage[1],
+        v.unsaturated_layer_thickness[i][1],
+        v.n_unsatlayers[i],
+        v.water_table_depth[i],
+        p.theta_s[i] - p.theta_r[i],
+    )
+    # Ensure that the unsaturated evaporation rate does not exceed the
+    # available unsaturated moisture
+    soilevapunsat = min(soilevapunsat, storage[1] / dt)
+    # Update the additional atmospheric demand
+    potential_soilevaporation -= soilevapunsat
+    storage = setindex(
+        storage,
+        storage[1] - soilevapunsat * dt,
+        1,
+    )
+    theta_drainable = lower_bound_drainable_porosity(p.theta_s[i], p.theta_fc[i])
+    soil_evaporation_saturated_zone = soil_evaporation_saturated_store(
+        potential_soilevaporation,
+        v.n_unsatlayers[i],
+        p.actual_layer_thickness[i][1],
+        v.water_table_depth[i],
+        theta_drainable,
+        dt,
+    )
+    return storage, soilevapunsat, soil_evaporation_saturated_zone
+end
+
 """
     soil_evaporation!(soil_model::SbmSoilModel)
 
@@ -942,41 +975,115 @@ function soil_evaporation!(soil_model::SbmSoilModel, dt::Float64, cells = 1:soil
     p = soil_model.parameters
 
     threaded_foreach(cells; basesize = 1000) do i
-        potsoilevap = potential_soilevaporation[i]
-        # First calculate the evaporation of unsaturated storage into the
-        # atmosphere from the upper layer.
-        soilevapunsat = soil_evaporation_unsaturated_store(
-            potsoilevap,
-            v.unsaturated_layer_depth[i][1],
-            v.unsaturated_layer_thickness[i][1],
-            v.n_unsatlayers[i],
-            v.water_table_depth[i],
-            p.theta_s[i] - p.theta_r[i],
+        storage, evaporation, saturated = column_soil_evaporation(
+            v, p, i, v.unsaturated_layer_depth[i], potential_soilevaporation[i], dt,
         )
-        # Ensure that the unsaturated evaporation rate does not exceed the
-        # available unsaturated moisture
-        soilevapunsat = min(soilevapunsat, v.unsaturated_layer_depth[i][1] / dt)
-        # Update the additional atmospheric demand
-        potsoilevap -= soilevapunsat
-        v.unsaturated_layer_depth[i] = setindex(
-            v.unsaturated_layer_depth[i],
-            v.unsaturated_layer_depth[i][1] - soilevapunsat * dt,
-            1,
-        )
-        theta_drainable = lower_bound_drainable_porosity(p.theta_s[i], p.theta_fc[i])
-        soil_evaporation_saturated_zone = soil_evaporation_saturated_store(
-            potsoilevap,
-            v.n_unsatlayers[i],
-            p.actual_layer_thickness[i][1],
-            v.water_table_depth[i],
-            theta_drainable,
-            dt,
-        )
-        v.soil_evaporation_saturated_zone[i] = soil_evaporation_saturated_zone
-        v.soil_evaporation[i] = soilevapunsat + soil_evaporation_saturated_zone
-        v.drainable_water_depth[i] -= soil_evaporation_saturated_zone * dt
+        v.unsaturated_layer_depth[i] = storage
+        v.soil_evaporation_saturated_zone[i] = saturated
+        v.soil_evaporation[i] = evaporation + saturated
+        v.drainable_water_depth[i] -= saturated * dt
     end
     return nothing
+end
+
+@inline function column_transpiration(
+        v, p, i, storage, drainable, rooting_depth, potential_transpiration, dt,
+    )
+    h3 = feddes_h3(p.h3_high[i], p.h3_low[i], potential_transpiration)
+    # Evaporation can leave tiny negative stores. Preserve the normal uptake
+    # limits in that case, even when atmospheric demand is zero.
+    if iszero(potential_transpiration) && drainable >= 0.0 && all(>=(0.0), storage)
+        return storage, 0.0, 0.0, h3
+    end
+
+    # Correct the last root fraction if the water table intersects the root zone.
+    n = v.n_unsatlayers[i]
+    roots = p.rootfraction[i]
+    thickness = v.unsaturated_layer_thickness[i]
+    lowest = 0.0
+    total = 0.0
+    if n > 0
+        for k in 1:(n - 1)
+            total += roots[k]
+        end
+        lowest = roots[n]
+        if v.water_table_depth[i] < rooting_depth[i]
+            rootlength = min(
+                p.actual_layer_thickness[i][n],
+                rooting_depth[i] - p.cumulative_layer_depth[i][n],
+            )
+            lowest *= thickness[n] / rootlength
+        end
+        total += lowest
+    end
+
+    scale = n > 0 ? max(1.0 / total, 1.0) : 0.0
+    actevapustore = 0.0
+    for k in eachindex(storage)
+        k > n && break
+        fraction = k < n ? roots[k] : lowest
+        rootfraction_unsat_scaled = rooting_depth[i] > 0.0 ? scale * fraction : 0.0
+        # A layer without roots cannot contribute to uptake at any water potential.
+        if iszero(rootfraction_unsat_scaled) && storage[k] >= 0.0
+            continue
+        end
+        volumetric_water_content = max(
+            storage[k] / thickness[k],
+            1.0e-7,
+        )
+        # For S >= 0.55 and 3 < c <= 15, Brooks-Corey gives
+        # h >= hb / 0.55^6 > 38 * hb for a negative air-entry head.
+        # Skip the pressure calculation only inside the Feddes plateau.
+        hb = p.air_entry_pressure[i]
+        c = p.brooks_corey_exponent[i][k]
+        saturation = volumetric_water_content / (p.theta_s[i] - p.theta_r[i])
+        alpha = if saturation >= 0.55 && 3.0 < c <= 15.0 && hb < 0.0 &&
+                38.0 * hb >= max(h3, p.h4[i]) && !iszero(p.alpha_h1[i])
+            1.0
+        else
+            head = head_brooks_corey(
+                volumetric_water_content, p.theta_s[i], p.theta_r[i], c, hb,
+            )
+            rwu_reduction_feddes(
+                head, p.h1[i], p.h2[i], h3, p.h4[i], p.alpha_h1[i],
+            )
+        end
+        availcap = min(
+            1.0,
+            max(
+                0.0,
+                (rooting_depth[i] - p.cumulative_layer_depth[i][k]) /
+                    thickness[k],
+            ),
+        )
+        maxextr = storage[k] * availcap / dt
+        actevapustore_layer =
+            min(alpha * rootfraction_unsat_scaled * potential_transpiration, maxextr)
+        unsaturated_layer_depth = storage[k] - actevapustore_layer * dt
+        actevapustore += actevapustore_layer
+        storage = setindex(storage, unsaturated_layer_depth, k)
+    end
+
+    # transpiration from saturated store
+    wetroots = scurve(
+        v.water_table_depth[i],
+        rooting_depth[i],
+        1.0,
+        p.wet_root_distribution_parameter[i],
+    )
+    alpha = rwu_reduction_feddes(
+        Float64(0.0),
+        p.h1[i],
+        p.h2[i],
+        h3,
+        p.h4[i],
+        p.alpha_h1[i],
+    )
+    restpottrans = potential_transpiration - actevapustore
+    actual_evaporation_saturated_zone =
+        min(restpottrans * wetroots * alpha, drainable / dt)
+
+    return storage, actevapustore, actual_evaporation_saturated_zone, h3
 end
 
 """
@@ -994,115 +1101,39 @@ function transpiration!(soil_model::SbmSoilModel, dt::Float64, cells = 1:soil_mo
     rooting_depth = get_rootingdepth(soil_model)
 
     threaded_foreach(cells; basesize = 250) do i
-        v.h3[i] = feddes_h3(p.h3_high[i], p.h3_low[i], potential_transpiration[i])
-
-        # Evaporation can leave tiny negative stores. Preserve the normal uptake
-        # limits in that case, even when atmospheric demand is zero.
         storage = v.unsaturated_layer_depth[i]
-        if iszero(potential_transpiration[i]) && v.drainable_water_depth[i] >= 0.0 &&
-                all(>=(0.0), storage)
-            v.actual_evaporation_unsaturated_store[i] = 0.0
-            v.actual_evaporation_saturated_zone[i] = 0.0
-            v.transpiration[i] = 0.0
-            return nothing
-        end
-
-        # compute sum of root fraction in unsaturated soil layers and adapt root fraction
-        # lowest unsaturated soil layer if water table depth intersects the unsaturated root
-        # zone
-        n = v.n_unsatlayers[i]
-        roots = p.rootfraction[i]
-        thickness = v.unsaturated_layer_thickness[i]
-        lowest = 0.0
-        total = 0.0
-        if n > 0
-            for k in 1:(n - 1)
-                total += roots[k]
-            end
-            lowest = roots[n]
-            if v.water_table_depth[i] < rooting_depth[i]
-                rootlength = min(
-                    p.actual_layer_thickness[i][n],
-                    rooting_depth[i] - p.cumulative_layer_depth[i][n],
-                )
-                lowest *= thickness[n] / rootlength
-            end
-            total += lowest
-        end
-
-        scale = n > 0 ? max(1.0 / total, 1.0) : 0.0
-        actevapustore = 0.0
-        for k in eachindex(storage)
-            k > n && break
-            fraction = k < n ? roots[k] : lowest
-            rootfraction_unsat_scaled = rooting_depth[i] > 0.0 ? scale * fraction : 0.0
-            # A layer without roots cannot contribute to uptake at any water potential.
-            if iszero(rootfraction_unsat_scaled) && storage[k] >= 0.0
-                continue
-            end
-            volumetric_water_content = max(
-                storage[k] / thickness[k],
-                1.0e-7,
-            )
-            # For S >= 0.55 and 3 < c <= 15, Brooks-Corey gives
-            # h >= hb / 0.55^6 > 38 * hb for a negative air-entry head.
-            # Skip the pressure calculation only inside the Feddes plateau.
-            hb = p.air_entry_pressure[i]
-            c = p.brooks_corey_exponent[i][k]
-            saturation = volumetric_water_content / (p.theta_s[i] - p.theta_r[i])
-            alpha = if saturation >= 0.55 && 3.0 < c <= 15.0 && hb < 0.0 &&
-                    38.0 * hb >= max(v.h3[i], p.h4[i]) && !iszero(p.alpha_h1[i])
-                1.0
-            else
-                head = head_brooks_corey(
-                    volumetric_water_content, p.theta_s[i], p.theta_r[i], c, hb,
-                )
-                rwu_reduction_feddes(
-                    head, p.h1[i], p.h2[i], v.h3[i], p.h4[i], p.alpha_h1[i],
-                )
-            end
-            availcap = min(
-                1.0,
-                max(
-                    0.0,
-                    (rooting_depth[i] - p.cumulative_layer_depth[i][k]) /
-                        thickness[k],
-                ),
-            )
-            maxextr = storage[k] * availcap / dt
-            actevapustore_layer =
-                min(alpha * rootfraction_unsat_scaled * potential_transpiration[i], maxextr)
-            unsaturated_layer_depth = storage[k] - actevapustore_layer * dt
-            actevapustore += actevapustore_layer
-            storage = setindex(storage, unsaturated_layer_depth, k)
-        end
+        drainable = v.drainable_water_depth[i]
+        storage, actevapustore, uptake_sat, h3 = column_transpiration(
+            v, p, i, storage, drainable, rooting_depth, potential_transpiration[i], dt,
+        )
+        v.h3[i] = h3
         v.unsaturated_layer_depth[i] = storage
-
-        # transpiration from saturated store
-        wetroots = scurve(
-            v.water_table_depth[i],
-            rooting_depth[i],
-            1.0,
-            p.wet_root_distribution_parameter[i],
-        )
-        alpha = rwu_reduction_feddes(
-            Float64(0.0),
-            p.h1[i],
-            p.h2[i],
-            v.h3[i],
-            p.h4[i],
-            p.alpha_h1[i],
-        )
-        restpottrans = potential_transpiration[i] - actevapustore
-        actual_evaporation_saturated_zone =
-            min(restpottrans * wetroots * alpha, v.drainable_water_depth[i] / dt)
-
         v.actual_evaporation_unsaturated_store[i] = actevapustore
-        v.actual_evaporation_saturated_zone[i] = actual_evaporation_saturated_zone
-        v.drainable_water_depth[i] -= actual_evaporation_saturated_zone * dt
-        v.transpiration[i] = actevapustore + actual_evaporation_saturated_zone
+        v.actual_evaporation_saturated_zone[i] = uptake_sat
+        v.drainable_water_depth[i] -= uptake_sat * dt
+        v.transpiration[i] = actevapustore + uptake_sat
     end
     return nothing
+end
+
+@inline function column_infiltration(v, p, i, storage, dt)
+    ustoredepth_excess = 0.0
+    active = v.n_unsatlayers[i]
+    thickness = v.unsaturated_layer_thickness[i]
+    porosity = p.theta_s[i] - p.theta_r[i]
+    # Carry surplus to the next shallower layer in a scalar register.
+    # A single write per layer replaces the two successive updates.
+    for k in length(storage):-1:1
+        k > active && continue
+        depth = storage[k]
+        k < active && (depth += ustoredepth_excess)
+        ustoredepth_excess = max(0.0, depth - thickness[k] * porosity)
+        storage = setindex(
+            storage, depth - ustoredepth_excess, k,
+        )
+    end
+    actual_infiltration = v.infiltration[i] - ustoredepth_excess / dt
+    return storage, actual_infiltration
 end
 
 """
@@ -1120,25 +1151,8 @@ function actual_infiltration!(soil_model::SbmSoilModel, dt::Float64, cells = 1:s
     p = soil_model.parameters
 
     threaded_foreach(cells; basesize = 1000) do i
-        # check soil moisture balance per layer
-        unsaturated_layer_depth = v.unsaturated_layer_depth[i]
-        ustoredepth_excess = 0.0
-        active = v.n_unsatlayers[i]
-        thickness = v.unsaturated_layer_thickness[i]
-        porosity = p.theta_s[i] - p.theta_r[i]
-        # Carry surplus to the next shallower layer in a scalar register.
-        # A single write per layer replaces the two successive updates.
-        for k in length(unsaturated_layer_depth):-1:1
-            k > active && continue
-            depth = unsaturated_layer_depth[k]
-            k < active && (depth += ustoredepth_excess)
-            ustoredepth_excess = max(0.0, depth - thickness[k] * porosity)
-            unsaturated_layer_depth = setindex(
-                unsaturated_layer_depth, depth - ustoredepth_excess, k,
-            )
-        end
-        v.unsaturated_layer_depth[i] = unsaturated_layer_depth
-        v.actual_infiltration[i] = v.infiltration[i] - ustoredepth_excess / dt
+        v.unsaturated_layer_depth[i], v.actual_infiltration[i] =
+            column_infiltration(v, p, i, v.unsaturated_layer_depth[i], dt)
     end
     return nothing
 end
@@ -1168,6 +1182,54 @@ function actual_infiltration_soil_path!(soil_model::SbmSoilModel, cells = 1:soil
     return nothing
 end
 
+@inline function column_capillary_flux(
+        v, p, i, storage, drainable, rooting_depth, actevapustore, remaining, dt,
+    )
+    layers = v.n_unsatlayers[i]
+    water_table = v.water_table_depth[i]
+    # Eliminate zero supply or demand before evaluating conductivity at the water table.
+    if layers == 0 || !(water_table > rooting_depth[i]) ||
+            actevapustore <= 0.0 ||
+            remaining <= 0.0 || drainable <= 0.0 ||
+            (water_table >= p.cap_hmax[i] > 0.0 && p.cap_n[i] > 0.0)
+        return storage, 0.0
+    end
+
+    ksat = hydraulic_conductivity_at_depth(
+        p.kv_profile,
+        p.vertical_hydraulic_conductivity_factor,
+        water_table,
+        i,
+        layers,
+    )
+    maxcapflux = max(
+        0.0,
+        min(
+            ksat,
+            actevapustore,
+            remaining / dt,
+            drainable / dt,
+        ),
+    )
+    netcapflux = maxcapflux * pow(
+        1.0 - min(water_table, p.cap_hmax[i]) / p.cap_hmax[i],
+        p.cap_n[i],
+    )
+
+    thickness = v.unsaturated_layer_thickness[i]
+    porosity = p.theta_s[i] - p.theta_r[i]
+    actual_capillary_flux = 0.0
+    for k in layers:-1:1
+        iszero(netcapflux) && break
+        capacity = max((thickness[k] * porosity - storage[k]) / dt, 0.0)
+        toadd = min(netcapflux, capacity)
+        storage = setindex(storage, storage[k] + toadd * dt, k)
+        netcapflux -= toadd
+        actual_capillary_flux += toadd
+    end
+    return storage, actual_capillary_flux
+end
+
 """
     capillary_flux!(soil_model::SbmSoilModel)
 
@@ -1179,54 +1241,35 @@ function capillary_flux!(soil_model::SbmSoilModel, dt::Float64, cells = 1:soil_m
     rooting_depth = get_rootingdepth(soil_model)
 
     threaded_foreach(cells; basesize = 1000) do i
-        layers = v.n_unsatlayers[i]
-        water_table = v.water_table_depth[i]
-        # Eliminate zero supply or demand before evaluating conductivity at the water table.
-        if layers == 0 || !(water_table > rooting_depth[i]) ||
-                v.actual_evaporation_unsaturated_store[i] <= 0.0 ||
-                v.unsaturated_store_capacity[i] <= 0.0 || v.drainable_water_depth[i] <= 0.0 ||
-                (water_table >= p.cap_hmax[i] > 0.0 && p.cap_n[i] > 0.0)
-            v.actual_capillary_flux[i] = 0.0
-            return nothing
-        end
-
-        ksat = hydraulic_conductivity_at_depth(
-            p.kv_profile,
-            p.vertical_hydraulic_conductivity_factor,
-            water_table,
-            i,
-            layers,
+        v.unsaturated_layer_depth[i], v.actual_capillary_flux[i] = column_capillary_flux(
+            v, p, i, v.unsaturated_layer_depth[i], v.drainable_water_depth[i], rooting_depth,
+            v.actual_evaporation_unsaturated_store[i], v.unsaturated_store_capacity[i], dt,
         )
-        maxcapflux = max(
-            0.0,
-            min(
-                ksat,
-                v.actual_evaporation_unsaturated_store[i],
-                v.unsaturated_store_capacity[i] / dt,
-                v.drainable_water_depth[i] / dt,
-            ),
-        )
-        netcapflux = maxcapflux * pow(
-            1.0 - min(water_table, p.cap_hmax[i]) / p.cap_hmax[i],
-            p.cap_n[i],
-        )
-
-        storage = v.unsaturated_layer_depth[i]
-        thickness = v.unsaturated_layer_thickness[i]
-        porosity = p.theta_s[i] - p.theta_r[i]
-        actual_capillary_flux = 0.0
-        for k in layers:-1:1
-            iszero(netcapflux) && break
-            capacity = max((thickness[k] * porosity - storage[k]) / dt, 0.0)
-            toadd = min(netcapflux, capacity)
-            storage = setindex(storage, storage[k] + toadd * dt, k)
-            netcapflux -= toadd
-            actual_capillary_flux += toadd
-        end
-        v.unsaturated_layer_depth[i] = storage
-        v.actual_capillary_flux[i] = actual_capillary_flux
     end
     return nothing
+end
+
+@inline function column_leakage(p, i, drainable, dt)
+    # With a finite conductivity prefactor and nonnegative attenuation,
+    # a zero leakage cap wins even for a dry cell. Keep the general
+    # expression for invalid columns so NaNs still propagate.
+    if p.kv_profile isa KvExponential && iszero(p.maximum_leakage[i]) &&
+            isfinite(drainable) && isfinite(dt) && dt > 0.0 &&
+            isfinite(p.vertical_hydraulic_conductivity_factor[i][p.number_of_layers[i]] *
+                p.kv_profile.kv_0[i]) &&
+            p.kv_profile.hydraulic_conductivity_scale_parameter[i] * p.soil_thickness[i] >= 0.0
+        return 0.0
+    end
+    deepksat = hydraulic_conductivity_at_depth(
+        p.kv_profile,
+        p.vertical_hydraulic_conductivity_factor,
+        p.soil_thickness[i],
+        i,
+        p.number_of_layers[i],
+    )
+
+    deeptransfer = min(drainable / dt, deepksat)
+    return max(0.0, min(p.maximum_leakage[i], deeptransfer))
 end
 
 """
@@ -1239,27 +1282,39 @@ function leakage!(soil_model::SbmSoilModel, dt::Float64, cells = 1:soil_model.n)
     p = soil_model.parameters
 
     threaded_foreach(cells; basesize = 1000) do i
-        # With a finite conductivity prefactor and nonnegative attenuation,
-        # a zero leakage cap wins even for a dry cell. Keep the general
-        # expression for invalid columns so NaNs still propagate.
-        if p.kv_profile isa KvExponential && iszero(p.maximum_leakage[i]) &&
-                isfinite(v.drainable_water_depth[i]) && isfinite(dt) && dt > 0.0 &&
-                isfinite(p.vertical_hydraulic_conductivity_factor[i][p.number_of_layers[i]] *
-                    p.kv_profile.kv_0[i]) &&
-                p.kv_profile.hydraulic_conductivity_scale_parameter[i] * p.soil_thickness[i] >= 0.0
-            v.actual_leakage[i] = 0.0
-            return nothing
-        end
-        deepksat = hydraulic_conductivity_at_depth(
-            p.kv_profile,
-            p.vertical_hydraulic_conductivity_factor,
-            p.soil_thickness[i],
-            i,
-            p.number_of_layers[i],
-        )
+        v.actual_leakage[i] = column_leakage(p, i, v.drainable_water_depth[i], dt)
+    end
+    return nothing
+end
 
-        deeptransfer = min(v.drainable_water_depth[i] / dt, deepksat)
-        v.actual_leakage[i] = max(0.0, min(p.maximum_leakage[i], deeptransfer))
+# Intermediate, discharge-only event steps consume only the updated stores,
+# saturation excess and recharge. Reuse the ordinary column equations but keep
+# the intermediate fluxes local until the final diagnostic step.
+function event_soil_columns!(soil_model::SbmSoilModel, dt::Float64)
+    (; potential_soilevaporation, potential_transpiration, water_flux_surface) =
+        soil_model.boundary_conditions
+    v, p = soil_model.variables, soil_model.parameters
+    rooting_depth = get_rootingdepth(soil_model)
+    @inbounds for i in 1:soil_model.n
+        storage, _, saturated = column_soil_evaporation(
+            v, p, i, v.unsaturated_layer_depth[i], potential_soilevaporation[i], dt,
+        )
+        drainable = v.drainable_water_depth[i] - saturated * dt
+        storage, actevapustore, uptake_sat, _ = column_transpiration(
+            v, p, i, storage, drainable, rooting_depth, potential_transpiration[i], dt,
+        )
+        drainable -= uptake_sat * dt
+        storage, actual_infiltration = column_infiltration(v, p, i, storage, dt)
+        v.saturation_excess_water[i] =
+            (water_flux_surface[i] - actual_infiltration) - v.infiltration_excess[i]
+        remaining = p.soil_water_capacity[i] - v.saturated_water_depth[i] -
+            sum(@view storage[1:p.number_of_layers[i]])
+        storage, capillary = column_capillary_flux(
+            v, p, i, storage, drainable, rooting_depth, actevapustore, remaining, dt,
+        )
+        leakage = column_leakage(p, i, drainable, dt)
+        v.unsaturated_layer_depth[i] = storage
+        v.recharge[i] = v.transfer[i] - capillary - leakage - uptake_sat - saturated
     end
     return nothing
 end
@@ -1305,6 +1360,13 @@ function update_soil_water_flow!(
         unsaturated_zone_flow!(soil_model, dt, analytical_layer_flow)
     else
         unsaturated_zone_flow!(soil_model, dt)
+    end
+    if !diagnostics && !config.model.water_mass_balance__flag &&
+            !config.model.land_surface_water_reinfiltration__flag &&
+            !config.model.land_surface_temperature__flag && !do_water_demand(config) &&
+            Threads.nthreads() == 1 && config.model.type == ModelType.sbm
+        event_soil_columns!(soil_model, dt)
+        return nothing
     end
     # Process independent columns together while their soil profiles are hot.
     block = Threads.nthreads() == 1 ? 512 : max(soil_model.n, 1)
