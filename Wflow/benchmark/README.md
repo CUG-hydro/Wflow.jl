@@ -171,6 +171,23 @@ The cache checks the incoming state and inputs and requires HBV snow without
 glaciers. Budget about 10 MB per cached day for 50,000 cells, plus static
 parameters. Discard the cache when the window or upstream inputs change.
 
+### Validate packed drainage and wave chains
+
+Compare the two native libraries with the earlier storage-local routing
+revision. Use the same machine and GCC options for both builds. The drainage
+test needs Python with NumPy and checks active depths 0 to 4, masked lanes,
+block boundaries, daily and hourly inputs, and rejection before mutation.
+
+```sh
+ref=c5bc19b5799dcdb23e72a66094b0a3a1974bd64d
+git show "$ref:Wflow/src/soil/drainage_avx512.c" > "$out/reference_drain.c"
+git show "$ref:Wflow/src/routing/surface/wave_batch.c" > "$out/reference_wave.c"
+gcc -O3 -shared -fPIC -ffp-contract=off "$out/reference_drain.c" -lmvec -lm -Wl,-z,defs -o "$out/reference_drain.so"
+gcc -O3 -shared -fPIC -ffp-contract=off -funroll-loops "$out/reference_wave.c" -o "$out/reference_wave.so"
+python3 Wflow/benchmark/drainage_compare.py "$out/reference_drain.so" "$WFLOW_DRAINAGE_LIB"
+julia -t1 --project=Wflow Wflow/benchmark/wave_chain.jl "$out/reference_wave.so" "$WFLOW_WAVE_LIB"
+```
+
 ### Fixed-step kernel and output regression
 
 Use the native build above and the same Julia environment for both checkouts.
@@ -354,4 +371,8 @@ and the order of state arrays identical. Only compare digests for revisions
 with the same array layout. Use `sbm_event_stages.jl` to inspect the cost of
 soil and routing separately. Discharge-only replay computes the infiltration
 split, moisture diagnostics and total storage on the last step of each
-window. Ordinary time stepping still computes them on every step.
+window. With one fixed subsurface step and recharge as the only boundary,
+the serial event kernel also defers groundwater diagnostics until the final
+step. Enabling water balance, additional boundaries or adaptive subsurface
+stepping retains the full subsurface update. Ordinary time stepping still
+computes all diagnostics on every step.
