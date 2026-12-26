@@ -133,6 +133,7 @@ chain_groups(double *data, int n, double dt, int steps, int groups) {
         }
         if (any) {
             for (int g = 0; g < groups; ++g) {
+                if (!active[g]) continue;
                 u[g] = _mm512_min_pd(
                     seed(_mm512_mask_div_pd(one, active[g], c[g], d[g]), 0.2),
                     seed(_mm512_mask_div_pd(one, active[g], c[g], a[g]), 1.0 / 3.0));
@@ -140,6 +141,7 @@ chain_groups(double *data, int n, double dt, int steps, int groups) {
             for (int j = 0; j < 5 && any; ++j) {
                 any = 0;
                 for (int g = 0; g < groups; ++g) {
+                    if (!active[g]) continue;
                     Vec x = u[g], x3 = x*x*x, flow = x3*x*x;
                     Vec p = d[g]*flow, t = a[g]*x3, f = p+t-c[g];
                     __mmask8 ok = active[g] & ge(flow, splat(1e-30))
@@ -150,6 +152,7 @@ chain_groups(double *data, int n, double dt, int steps, int groups) {
                     pending[g] &= ~ok;
                     active[g] &= ~ok;
                     any |= active[g];
+                    if (!active[g]) continue;
                     Vec h = splat(5.0)*p + splat(3.0)*t;
                     Vec den = h*h - f*(splat(10.0)*p + splat(3.0)*t);
                     u[g] *= one - _mm512_maskz_div_pd(active[g], f*h, den);
