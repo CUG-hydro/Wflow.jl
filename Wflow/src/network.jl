@@ -44,6 +44,38 @@ end
     dst::Vector{Vector{Int}} = Vector{Int}[]
 end
 
+"""
+Upstream node indices in topological order. Store edges contiguously so that
+successive routing cells do not need to chase separate heap allocations.
+Each row is a fixed-length view, including rows for headwaters.
+"""
+struct UpstreamNodes <: AbstractVector{SubArray{Int, 1, Vector{Int}, Tuple{UnitRange{Int}}, true}}
+    offsets::Vector{Int}
+    sources::Vector{Int}
+end
+
+UpstreamNodes() = UpstreamNodes([1], Int[])
+
+function Base.convert(::Type{UpstreamNodes}, rows::AbstractVector{<:AbstractVector})
+    offsets = Int[1]
+    sources = Int[]
+    sizehint!(offsets, length(rows) + 1)
+    for row in rows
+        append!(sources, row)
+        push!(offsets, length(sources) + 1)
+    end
+    return UpstreamNodes(offsets, sources)
+end
+
+Base.convert(::Type{UpstreamNodes}, rows::UpstreamNodes) = rows
+Base.size(rows::UpstreamNodes) = (length(rows.offsets) - 1,)
+Base.IndexStyle(::Type{UpstreamNodes}) = IndexLinear()
+
+@inline function Base.getindex(rows::UpstreamNodes, i::Int)
+    @boundscheck checkbounds(rows, i)
+    return view(rows.sources, rows.offsets[i]:(rows.offsets[i + 1] - 1))
+end
+
 "Struct for storing network information land domain."
 @kwdef struct NetworkLand
     # dimension of 2D model
@@ -77,7 +109,24 @@ end
     # maps `order_subdomain` to traversion order of the complete domain
     subdomain_indices::Vector{Vector{Int}} = Vector{Int}[]
     # upstream nodes (directed graph)
-    upstream_nodes::Vector{Vector{Int}} = Vector{Int}[]
+    upstream_nodes::UpstreamNodes = UpstreamNodes()
+end
+
+# Schedule a cell as soon as the largest storage index in its upstream
+# catchment is reached. A stable sort preserves topological order for ties.
+# Keep the original row numbers so each incoming sum retains its exact order.
+function land_routing_rows(network::NetworkLand)
+    (; order, upstream_nodes) = network
+    priority = zeros(Int, length(order))
+    for (row, node) in enumerate(order)
+        key = node
+        for source in upstream_nodes[row]
+            priority[source] > 0 || error("Expected a topological order")
+            key = max(key, priority[source])
+        end
+        priority[node] = key
+    end
+    return sortperm(priority[order])
 end
 
 """
@@ -204,7 +253,7 @@ end
     # maps `order_subdomain` to traversion order of the complete domain
     subdomain_indices::Vector{Vector{Int}} = Vector{Int}[]
     # upstream nodes (directed graph)
-    upstream_nodes::Vector{Vector{Int}} = Vector{Int}[]
+    upstream_nodes::UpstreamNodes = UpstreamNodes()
 end
 
 """

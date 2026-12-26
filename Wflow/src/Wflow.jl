@@ -1,6 +1,7 @@
 module Wflow
 
 import BasicModelInterface as BMI
+import Libdl
 
 using Accessors: @optic, @reset, PropertyLens
 using Base.Threads: nthreads
@@ -283,6 +284,8 @@ include("subdomains.jl")
 include("logging.jl")
 include("states.jl")
 include("mass_balance.jl")
+include("sbm_event.jl")
+include("sbm_gauge_event.jl")
 
 """
     run(tomlpath::AbstractString; silent = false)

@@ -90,6 +90,60 @@ function LandHydrologySBM(dataset::NCDataset, config::Config, domain::DomainLand
     )
 end
 
+function update_canopy_snow!(land::LandHydrologySBM, domain, config, dt, ::Nothing, time)
+    (; interception, snow, atmospheric_forcing) = land
+    update_interception_model!(interception, atmospheric_forcing, dt)
+
+    update_bc_snow_model!(snow, (; interception))
+    update_snow_model!(snow, atmospheric_forcing, dt)
+
+    if config.model.snow_gravitational_transport__flag
+        lateral_snow_transport!(snow, domain.land, dt)
+    end
+    return nothing
+end
+
+include("vegetation/canopy_snow_cache.jl")
+
+# With no demand or reinfiltration, the surface flux reaching soil is independent
+# of routing. Only open-water evaporation depends on the previous water depth.
+function event_surface_fluxes!(
+        land::LandHydrologySBM, routing::Routing, domain::Domain, dt::Float64,
+        soil::SbmSoilModel, runoff::OpenWaterRunoff, snow::SnowHbvModel,
+        interception::AbstractInterceptionModel,
+    )
+    (; atmospheric_forcing) = land
+    (; canopy_gap_fraction) = land.vegetation_parameters
+    (; potential_evaporation) = atmospheric_forcing
+    (; potential_transpiration, potential_soilevaporation, water_flux_surface) =
+        soil.boundary_conditions
+    (; river_fraction, water_fraction) = domain.land.parameters
+    (; runoff_land, actual_open_water_evaporation_land, net_runoff_river) = runoff.variables
+    (; canopy_potevap, interception_rate) = interception.variables
+    # The ordinary snow flux adds zero glacier melt here.
+    rain = snow.variables.runoff
+    depth = routing.overland_flow.variables.h
+    @inbounds for i in eachindex(water_flux_surface)
+        water = rain[i] + 0.0
+        to_river = min(1.0, river_fraction[i]) * water
+        to_land = min(1.0, water_fraction[i]) * water
+        runoff_land[i] = to_land
+        actual_open_water_evaporation_land[i] =
+            water_fraction[i] * min(depth[i] / dt, potential_evaporation[i])
+        water_flux_surface[i] = max(water - to_river - to_land + 0.0, 0.0)
+        potential_transpiration[i] = max(0.0, canopy_potevap[i] - interception_rate[i])
+        fraction = max(canopy_gap_fraction[i] - water_fraction[i] - river_fraction[i], 0.0)
+        potential_soilevaporation[i] = fraction * potential_evaporation[i]
+    end
+    river_depth = routing.river_flow.variables.h
+    for (i, cell) in enumerate(domain.river.network.land_indices)
+        fraction = river_fraction[cell]
+        net_runoff_river[cell] = min(1.0, fraction) * (rain[cell] + 0.0) -
+            fraction * min(river_depth[i] / dt, potential_evaporation[cell])
+    end
+    return nothing
+end
+
 "Update land hydrology model with SBM soil model for a single timestep"
 function update_land_hydrology_model!(
         land_hydrology_model::LandHydrologySBM,
@@ -97,6 +151,9 @@ function update_land_hydrology_model!(
         domain::Domain,
         config::Config,
         dt::Float64,
+        cache = nothing,
+        time = nothing,
+        diagnostics::Bool = true,
     )
     (; parameters) = domain.land
     (;
@@ -111,13 +168,25 @@ function update_land_hydrology_model!(
         atmospheric_forcing,
     ) = land_hydrology_model
 
-    update_interception_model!(interception, atmospheric_forcing, dt)
+    if cache isa EventCanopyCache
+        replay_canopy_snow!(
+            land_hydrology_model, domain, config, dt, cache.cache, time, diagnostics,
+        )
+    else
+        update_canopy_snow!(land_hydrology_model, domain, config, dt, cache, time)
+    end
 
-    update_bc_snow_model!(snow, (; interception))
-    update_snow_model!(snow, atmospheric_forcing, dt)
-
-    if config.model.snow_gravitational_transport__flag
-        lateral_snow_transport!(snow, domain.land, dt)
+    if !diagnostics && cache isa EventCanopyCache &&
+            !config.model.water_mass_balance__flag && !do_water_demand(config) &&
+            !config.model.land_surface_water_reinfiltration__flag &&
+            land_surface_temperature isa NoLandSurfaceTemperatureModel
+        event_surface_fluxes!(
+            land_hydrology_model, routing, domain, dt, soil, runoff, snow, interception,
+        )
+        update_soil_water_flow!(
+            soil, atmospheric_forcing, (; snow, runoff, demand), config, dt, false,
+        )
+        return nothing
     end
 
     update_glacier_model!(glacier, atmospheric_forcing, dt)
@@ -149,7 +218,9 @@ function update_land_hydrology_model!(
         dt,
     )
 
-    update_soil_water_flow!(soil, atmospheric_forcing, (; snow, runoff, demand), config, dt)
+    update_soil_water_flow!(
+        soil, atmospheric_forcing, (; snow, runoff, demand), config, dt, diagnostics,
+    )
     @. soil.variables.actual_evapotranspiration += interception.variables.interception_rate
 
     # Update land surface temperature if enabled

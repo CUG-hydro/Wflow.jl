@@ -238,13 +238,9 @@ function kinwave_subsurface_update!(
                     # goes to the river (flow_fraction_to_river) and part goes to the subsurface
                     # flow reservoir (1.0 - flow_fraction_to_river) upstream nodes with a
                     # reservoir are excluded
-                    q_in[v] = sum_at(
-                        i -> q[i] * (1.0 - flow_fraction_to_river[i]),
-                        upstream_nodes[n],
-                    )
-                    to_river_cumulative[v] +=
-                        sum_at(i -> q[i] * flow_fraction_to_river[i], upstream_nodes[n]) *
-                        dt
+                    q_in[v], diverted =
+                        split_upstream_flow(q, flow_fraction_to_river, upstream_nodes[n])
+                    to_river_cumulative[v] += diverted * dt
                 else
                     q_in[v] = sum_at(i -> q[i], upstream_nodes[n])
                 end
@@ -265,15 +261,24 @@ function kinwave_subsurface_update!(
                     soil_model,
                     v,
                 )
-                q_in_cumulative[v] += q_in[v] * dt
-                q_cumulative[v] += q[v] * dt
                 exfiltwater_cumulative[v] += _exfiltwater * dt
                 q_net_cumulative[v] += netflux * area[v] * dt
-                head[v] = top[v] - water_table_depth[v]
-                storage[v] =
-                    specific_yield[v] * (soil_thickness[v] - water_table_depth[v]) * area[v]
             end
         end
+    end
+    # These diagnostics do not feed downstream cells. Stream them in storage
+    # order once the topological sweep has completed.
+    cells = eachindex(
+        q, q_in, q_in_cumulative, q_cumulative, head, top, water_table_depth,
+        storage, specific_yield, soil_thickness, area,
+    )
+    @inbounds @simd for cell_idx in cells
+        q_in_cumulative[cell_idx] += q_in[cell_idx] * dt
+        q_cumulative[cell_idx] += q[cell_idx] * dt
+        head[cell_idx] = top[cell_idx] - water_table_depth[cell_idx]
+        storage[cell_idx] =
+            specific_yield[cell_idx] *
+            (soil_thickness[cell_idx] - water_table_depth[cell_idx]) * area[cell_idx]
     end
     return nothing
 end
@@ -355,3 +360,44 @@ get_flux_to_river(subsurface_flow_model::LateralSSFModel, inds::Vector{Int}) =
 # wrapper method
 get_water_depth(subsurface_flow_model::LateralSSFModel) =
     subsurface_flow_model.variables.water_table_depth
+
+function update_event_subsurface!(
+        ssf::LateralSSFModel, soil::SbmSoilModel, domain::Domain, dt::Float64, diagnostics::Bool,
+    )
+    (; timestepping, boundary_conditions, variables, parameters) = ssf
+    (; recharge, river, drain, well) = boundary_conditions
+    (; network) = domain.land
+    if diagnostics || timestepping.adaptive || !(timestepping.dt_fixed >= dt > 0.0) ||
+            !(recharge isa RechargeModel) || !isnothing(river) || !isnothing(drain) ||
+            !isnothing(well) || Threads.nthreads() != 1 ||
+            length(network.order_subdomain) != 1 || network.land_indices != eachindex(variables.q)
+        return update_subsurface_flow_model!(ssf, soil, domain, dt)
+    end
+
+    # A single fixed substep with only recharge. Stream the boundary and
+    # discharge averages through the sweep, retaining the rounding of the
+    # general accumulator. Diagnostics are restored by the final full step.
+    (; q, q_max, water_table_depth, q_average, exfiltwater_average, to_river_average) = variables
+    (; flow_length, flow_width, flow_fraction_to_river) = domain.land.parameters
+    (; slope, specific_yield, soil_thickness, area, kh_profile) = parameters
+    (; rate) = recharge.variables
+    order = only(network.order_subdomain)
+    rows = only(network.subdomain_indices)
+    @inbounds for j in eachindex(order, rows)
+        v = order[j]
+        q_in, diverted = split_upstream_flow(q, flow_fraction_to_river, network.upstream_nodes[rows[j]])
+        flux = 0.0 + check_flux(rate[v] * area[v], ssf, v)
+        q[v], water_table_depth[v], exfilt, _ = @inline kinematic_wave_ssf(
+            q_in, q[v], water_table_depth[v], flux, slope[v], specific_yield[v],
+            soil_thickness[v], dt, flow_length[v], flow_width[v], q_max[v],
+            kh_profile, soil, v,
+        )
+        to_river_average[v] = iszero(diverted) ? 0.0 : (0.0 + diverted * dt) / dt
+        exfiltwater_average[v] = iszero(exfilt) ? 0.0 : (0.0 + exfilt * dt) / dt
+    end
+    # With balance and output disabled, only reservoir inlets consume q_average.
+    for v in domain.reservoir.network.land_indices
+        q_average[v] = (0.0 + q[v] * dt) / dt
+    end
+    return nothing
+end

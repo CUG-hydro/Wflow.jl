@@ -1,10 +1,23 @@
+"Reusable storage for a single decoded meteorological time slice."
+struct ForcingBuffer{F, R, D, G}
+    field::F
+    raw::R
+    decoded::D
+    grid::G
+    selected::Vector{Float64}
+end
+
 "NetCDF forcing files with only the currently selected file open."
 mutable struct RollingDataset{D <: NCDataset}
     paths::Vector{String}
     file_end_indices::Vector{Int}
     dataset::D
     file_index::Int
+    buffers::Dict{String, Union{Nothing, ForcingBuffer}}
 end
+
+RollingDataset(paths, file_end_indices, dataset::NCDataset, file_index) =
+    RollingDataset(paths, file_end_indices, dataset, file_index, Dict{String, Union{Nothing, ForcingBuffer}}())
 
 function RollingDataset(paths::Vector{String})
     times_per_file = map(paths) do path
@@ -28,7 +41,7 @@ function dataset_index!(dataset::RollingDataset{D}, index::Int)::Tuple{D, Int} w
     file_index = searchsortedfirst(dataset.file_end_indices, index)
     checkbounds(dataset.paths, file_index)
     if file_index != dataset.file_index
-        close(dataset.dataset)
+        close(dataset)
         dataset.file_index = 0
         dataset.dataset = NCDataset(dataset.paths[file_index])
         dataset.file_index = file_index
@@ -39,7 +52,11 @@ function dataset_index!(dataset::RollingDataset{D}, index::Int)::Tuple{D, Int} w
     return dataset.dataset, index - previous_end
 end
 
-Base.close(dataset::RollingDataset) = close(dataset.dataset)
+function Base.close(dataset::RollingDataset)
+    # Each buffer holds a variable from the current file, including its CF attributes.
+    empty!(dataset.buffers)
+    return close(dataset.dataset)
+end
 
 """Turn "a.aa.aaa" into (:a, :aa, :aaa)"""
 symbols(s::AbstractString) = Tuple(Symbol(x) for x in split(s, '.'))
@@ -47,6 +64,14 @@ symbols(s::AbstractString) = Tuple(Symbol(x) for x in split(s, '.'))
 "Get a nested field using a tuple of Symbols"
 param(obj, fields::Tuple{Vararg{Symbol}}) = foldl(getproperty, fields; init = obj)
 param(obj, fields::AbstractString) = param(obj, symbols(fields))
+
+function forcing_time_index(times, t)
+    # this behaves like a backward fill interpolation
+    i = findfirst(>=(t), times)
+    t < first(times) && throw(DomainError("time $t before dataset begin $(first(times))"))
+    i === nothing && throw(DomainError("time $t after dataset end $(last(times))"))
+    return i
+end
 
 "Extract a netCDF variable at a given time"
 function get_at(
@@ -57,10 +82,7 @@ function get_at(
         t::TimeType,
         dt::Float64,
     )
-    # this behaves like a backward fill interpolation
-    i = findfirst(>=(t), times)
-    t < first(times) && throw(DomainError("time $t before dataset begin $(first(times))"))
-    i === nothing && throw(DomainError("time $t after dataset end $(last(times))"))
+    i = forcing_time_index(times, t)
     return get_at(ds, var, metadata, i, dt)
 end
 
@@ -145,6 +167,61 @@ function load_fixed_forcing!(model)
     return nothing
 end
 
+# Only cache conventional 3-D floating grids. Other layouts and data types continue
+# through read_standardized, as do readers without in-place CF decoding.
+function forcing_buffer(ds::NCDataset, name)
+    isdefined(NCDatasets, :load!) || return nothing
+    field = ds[name]
+    dims = dimsize(field)
+    length(dims) == 3 && all(>(1), values(dims)) || return nothing
+    order = map(internal_dim_name, keys(dims))
+    order in ((:x, :y, :time), (:y, :x, :time)) || return nothing
+    Base.nonmissingtype(eltype(field)) in (Float32, Float64) || return nothing
+    raw_type = eltype(parent(field))
+    raw_type in (Float32, Float64) || return nothing
+    shape = (size(field, 1), size(field, 2))
+    raw = Matrix{raw_type}(undef, shape)
+    decoded = eltype(field) === raw_type ? raw : Matrix{eltype(field)}(undef, shape)
+    applicable(NCDatasets.load!, field, decoded, raw, :, :, 1) || return nothing
+
+    # Keep the native storage order for load! and expose increasing (x, y) via views.
+    xy = first(order) == :x ? decoded : PermutedDimsArray(decoded, (2, 1))
+    directions = dim_directions(ds, (:x, :y))
+    x = directions.x ? (:) : (size(xy, 1):-1:1)
+    y = directions.y ? (:) : (size(xy, 2):-1:1)
+    return ForcingBuffer(field, raw, decoded, view(xy, x, y), Float64[])
+end
+
+function read_meteorology!(
+        buffer::ForcingBuffer, index, var, metadata, dt, time, sel, coverage, reservoir,
+    )
+    (; field, decoded, raw, grid, selected) = buffer
+    NCDatasets.load!(field, decoded, raw, :, :, index)
+    # Preserve rounding in the original precision before conversion to Float64.
+    apply_affine_transform!(grid, var)
+
+    # Only precipitation and potential evaporation use this branch. Both have a
+    # multiplicative SI conversion, so clearing the cells after the affine step is safe.
+    if !isnothing(coverage)
+        for (i, cells) in enumerate(coverage)
+            values = apply_unit_and_type_transform!(grid[cells], metadata; dt_val = dt)
+            reservoir[i] = mean(values)
+            grid[cells] .= 0
+        end
+    end
+
+    resize!(selected, length(sel))
+    for j in eachindex(sel)
+        value = grid[sel[j]]
+        if ismissing(value)
+            msg = "Forcing data at $time has missing values on active model cells for $(variable_name(var))"
+            throw(ArgumentError(msg))
+        end
+        selected[j] = value
+    end
+    return to_SI!(selected, metadata.unit; dt_val = dt)
+end
+
 """
     update_forcing!(model::Model)
 
@@ -163,17 +240,40 @@ function update_forcing!(model)
         param_res = get_param_res(model)
     end
 
-    # load from netCDF into the model according to the mapping
+    # Resolve the common timestamp lazily, since all inputs may be fixed.
+    index = nothing
     for (par, ncvar) in forcing_parameters
         # no need to update fixed values
-        variable_name(ncvar) === nothing && continue
+        name = variable_name(ncvar)
+        isnothing(name) && continue
 
         time = convert(eltype(dataset_times), clock.time)
         metadata = get_metadata(par, land)
         if !metadata.allow_dynamic_input
             error("Tried to update '$par' forcing from input, which is not allowed.")
         end
-        data = get_at(dataset, ncvar, metadata, dataset_times, time, clock.dt)
+        if isnothing(index)
+            index = forcing_time_index(dataset_times, time)
+        end
+        ds, local_index = dataset_index!(dataset, index)
+        sel = active_indices(domain, par)
+        if metadata.type === Float64 &&
+                (par in mover_params || par == "atmosphere_air__temperature")
+            buffer = get!(dataset.buffers, name) do
+                forcing_buffer(ds, name)
+            end
+            if !isnothing(buffer)
+                move = do_reservoirs && par in mover_params
+                values = read_meteorology!(
+                    buffer, local_index, ncvar, metadata, clock.dt, time, sel,
+                    move ? sel_reservoirs : nothing, move ? param_res[par] : nothing,
+                )
+                param, _ = get_field_in_model(model, par; check_allow_dynamic_input = true)
+                param .= values
+                continue
+            end
+        end
+        data = get_at(ds, ncvar, metadata, local_index, clock.dt)
 
         # calculate the mean precipitation and evaporation over reservoirs and put these
         # into the reservoir structs and set the precipitation and evaporation to 0 in the
@@ -187,7 +287,6 @@ function update_forcing!(model)
                 end
             end
         end
-        sel = active_indices(domain, par)
         # missing data for observed reservoir outflow is allowed at reservoir location(s)
         if par == "reservoir_water__outgoing_observed_volume_flow_rate"
             data_sel = nomissing(data[sel], MISSING_VALUE)
@@ -477,6 +576,8 @@ function setup_grid_netcdf(
             name,
             float_type,
             dims;
+            deflatelevel = iszero(deflatelevel) ? nothing : deflatelevel,
+            shuffle = !iszero(deflatelevel),
             attrib = ["_FillValue" => float_type(NaN), "units" => unit_str],
         )
     end
@@ -485,8 +586,9 @@ end
 
 "Add a new time to the unlimited time dimension, and return the index"
 function add_time(ds, time)
-    i = length(ds["time"]) + 1
-    ds["time"][i] = time
+    time_axis = ds["time"]
+    i = length(time_axis) + 1
+    time_axis[i] = time
     return i
 end
 
@@ -517,6 +619,8 @@ end
     output_map::Dict{String, OutputData} = Dict()
     # The reducer associated with the output variables
     reducer::R = nothing
+    # Only setup_grid_netcdf creates unscaled variables with NaN fill values.
+    grid_buffer::Union{Nothing, Matrix{Float32}, Matrix{Float64}} = nothing
 end
 
 @with_kw struct CSVWriter
@@ -783,7 +887,10 @@ function Writer(
             deflatelevel,
         )
         @info "Created an output netCDF file `$output_path_grid` for grid data, using compression level `$deflatelevel`."
-        NCWriter(; output_path = output_path_grid, output_dataset, output_map)
+        NCWriter(;
+            output_path = output_path_grid, output_dataset, output_map,
+            grid_buffer = Matrix{Float32}(undef, length(x_coords), length(y_coords)),
+        )
     else
         NCWriter()
     end
@@ -806,7 +913,10 @@ function Writer(
             float_type = Float64,
         )
         @info "Created a state output netCDF file `$output_path_endstate`."
-        NCWriter(; output_path = output_path_endstate, output_dataset, output_map)
+        NCWriter(;
+            output_path = output_path_endstate, output_dataset, output_map,
+            grid_buffer = Matrix{Float64}(undef, length(x_coords), length(y_coords)),
+        )
 
     else
         NCWriter()
@@ -868,6 +978,18 @@ function Writer(
     return Writer(; grid_writer, scalar_writer, endstate_writer, csv_writer, extra_dim)
 end
 
+# Point and map reducers only read selected cells. Domain-wide reductions
+# retain the original dense storage and floating-point reduction order.
+function output_layer(vector::Vector{SVector{N, T}}, layer, col) where {N, T}
+    if isbitstype(T) && (isnothing(col.reducer) || !isnothing(col.map))
+        layers = reshape(reinterpret(T, vector), N, length(vector))
+        return view(layers, layer, :)
+    end
+    return getindex.(vector, layer)
+end
+
+output_layer(vector, layer, col) = getindex.(vector, layer)
+
 "Write a new timestep with scalar data to a netCDF file"
 function write_netcdf_timestep(model::AbstractModel, writer::NCWriter{<:NCDataset, <:Dict})
     (; clock) = model
@@ -885,18 +1007,46 @@ function write_netcdf_timestep(model::AbstractModel, writer::NCWriter{<:NCDatase
         elseif elemtype <: SVector
             # check if a layer index is specified in the TOML file
             if !isnothing(layer)
-                v = from_SI(reducer_(getindex.(vector, layer)), unit; dt_val)
+                v = from_SI(reducer_(output_layer(vector, layer, var)), unit; dt_val)
                 output_dataset[name][:, time_index] .= v
             else
                 nlayer = length(first(vector))
+                variable = output_dataset[name]
                 for i in 1:nlayer
-                    v = from_SI(reducer_(getindex.(vector, i)), unit; dt_val)
-                    output_dataset[name][:, i, time_index] .= v
+                    v = from_SI(reducer_(output_layer(vector, i, var)), unit; dt_val)
+                    variable[:, i, time_index] .= v
                 end
             end
         else
             error("Unsupported output type: ", elemtype)
         end
+    end
+    return nothing
+end
+
+# Scatter only active cells. Keep conversion in Float64 before rounding to
+# the file precision, just as in the generic missing-aware output path.
+function scatter_grid!(buffer, vector, sel, unit, dt, layer, clear = true)
+    clear && fill!(buffer, NaN)
+    temperature = unit == ABSOLUTE_DEGREES
+    factor = temperature ? 1.0 : to_SI_factor(unit; dt_val = dt)
+    for i in eachindex(sel)
+        value = Float64(isnothing(layer) ? vector[i] : vector[i][layer])
+        buffer[sel[i]] = temperature ? value - 273.15 : value / factor
+    end
+    return buffer
+end
+
+function write_grid_variable!(buffer, variable, vector, sel, unit, dt, time_index, clear = true)
+    if eltype(vector) <: SVector
+        for layer in eachindex(first(vector))
+            scatter_grid!(buffer, vector, sel, unit, dt, layer, clear)
+            variable[:, :, layer, time_index] = buffer
+            clear = false
+        end
+    else
+        scatter_grid!(buffer, vector, sel, unit, dt, nothing, clear)
+        variable[:, :, time_index] = buffer
     end
     return nothing
 end
@@ -907,6 +1057,21 @@ function write_netcdf_timestep(model::AbstractModel, writer::NCWriter{<:NCDatase
     (; clock, domain) = model
 
     time_index = add_time(output_dataset, clock.time)
+    if !isnothing(writer.grid_buffer)
+        # All active cells are overwritten. Inactive cells stay NaN as long
+        # as consecutive variables (or layers) use the same index vector.
+        previous_sel = nothing
+        for (key, val) in output_map
+            sel = active_indices(domain, val.par)
+            variable = NCDatasets.variable(output_dataset, key)
+            write_grid_variable!(
+                writer.grid_buffer, variable, val.vector, sel, val.unit, clock.dt, time_index,
+                sel !== previous_sel,
+            )
+            previous_sel = sel
+        end
+        return model
+    end
     buffer = zeros(Union{Float64, Missing}, domain.land.network.modelsize)
     for (key, val) in output_map
         (; par, vector, unit) = val
@@ -1075,7 +1240,8 @@ function reducer(col, rev_inds, indices, x_nc, y_nc, config, dataset)::Function
             end
             push!(inds[v], ind)
         end
-        return A -> [f(A[inds[id]]) for id in ids]
+        groups = [inds[id] for id in ids]
+        return map_output_reducer(f, groups)
     elseif !isnothing(reducer)
         # reduce over all active cells
         # needs to be behind the map if statement, because it also can use a reducer
@@ -1120,6 +1286,17 @@ function reducer(col, rev_inds, indices, x_nc, y_nc, config, dataset)::Function
     end
 end
 
+# A gauge map normally has one cell per ID. Gather those cells in ID order
+# without materializing one temporary array per gauge. Keep only's error
+# for multiple cells assigned to an ID.
+function map_output_reducer(f::F, groups) where {F}
+    if f === only && all(group -> length(group) == 1, groups)
+        cells = only.(groups)
+        return values -> values[cells]
+    end
+    return values -> [f(values[group]) for group in groups]
+end
+
 function write_csv_row(model::AbstractModel, csv_writer::CSVWriter)
     (; clock) = model
     (; output_path, output_io, output_map, reducer) = csv_writer
@@ -1132,7 +1309,9 @@ function write_csv_row(model::AbstractModel, csv_writer::CSVWriter)
         if eltype(vector) <: SVector
             # indexing is required in case of a SVector and CSV output
             i = only(col.layer)
-            v = reducer_(getindex.(vector, i))
+            v = reducer_(output_layer(vector, i, col))
+        elseif vector isa Vector || isnothing(col.reducer) || !isnothing(col.map)
+            v = reducer_(vector)
         else
             v = reducer_(collect(vector))
         end

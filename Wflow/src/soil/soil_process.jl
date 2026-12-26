@@ -41,7 +41,7 @@ function infiltration(
 end
 
 """
-    unsatzone_flow_layer(usd, kv_z, l_sat, brooks_corey_exponent)
+    unsatzone_flow_layer(usd, kv_z, l_sat, brooks_corey_exponent, dt)
 
 Assuming a unit head gradient, the transfer of water from an unsaturated store layer `usd`
 is controlled by the vertical saturated hydraulic conductivity `kv_z` (bottom layer or water
@@ -58,22 +58,28 @@ function unsatzone_flow_layer(
     if unsaturated_layer_depth <= 0.0
         return 0.0, 0.0
     end
-    # Excess soil water:
-    # first transfer soil water > maximum soil water capacity layer (iteration is not
-    # required because of steady theta (unsaturated_layer_depth))
-
-    st_sat = max(0.0, unsaturated_layer_depth - l_sat)
-
+    max_step_depth = 2.0e-4
     relative_conductivity =
         bounded_power(unsaturated_layer_depth / l_sat, brooks_corey_exponent)
     st = kv_z * relative_conductivity
-    sum_ast = min(st, st_sat / dt)
-    unsaturated_layer_depth -= sum_ast * dt
+    if unsaturated_layer_depth <= l_sat
+        # A single explicit substep needs neither cld nor another conductivity evaluation.
+        if st * dt <= max_step_depth && st < unsaturated_layer_depth / dt
+            return unsaturated_layer_depth - st * dt, st
+        end
+        sum_ast = 0.0
+    else
+        sum_ast = min(st, (unsaturated_layer_depth - l_sat) / dt)
+        unsaturated_layer_depth -= sum_ast * dt
+        if sum_ast == st
+            return unsaturated_layer_depth, sum_ast
+        end
+    end
 
     # number of iterations (to reduce "overshooting") based on fixed maximum change in soil
     # water per iteration step (0.2 mm / model timestep)
     remainder = min((st - sum_ast) * dt, unsaturated_layer_depth)
-    its = Int(cld(remainder, 2.0e-4))
+    its = Int(cld(remainder, max_step_depth))
     for _ in 1:its
         # unsaturated_layer_depth only changed if sum_ast > 0, otherwise the relative
         # conductivity can be reused
@@ -95,6 +101,40 @@ function unsatzone_flow_layer(
     end
 
     return unsaturated_layer_depth, sum_ast
+end
+
+"""
+    analytical_layer_flow(storage, kv_z, capacity, exponent, dt)
+
+Integrate gravity drainage for one layer with fixed capacity [m] and conductivity
+[m s⁻¹] over dt [s]. Inflow is added before drainage. Return storage [m] and
+mean flux [m s⁻¹]. Above capacity the flux is constant, leaving only the unused
+part of the timestep for the Brooks-Corey power law.
+"""
+function analytical_layer_flow(storage, kv_z, capacity, exponent, dt)
+    if storage <= 0.0
+        return 0.0, 0.0
+    elseif capacity <= 0.0 || exponent < 1.0
+        return unsatzone_flow_layer(storage, kv_z, capacity, exponent, dt)
+    end
+
+    available = kv_z * dt
+    excess = max(0.0, storage - capacity)
+    if available <= excess
+        return storage - available, kv_z
+    end
+
+    initial = min(storage, capacity)
+    remaining = (available - excess) / capacity
+    b = exponent - 1.0
+    log_ratio = if iszero(b)
+        -remaining
+    else
+        -log1p(b * remaining * pow(initial / capacity, b)) / b
+    end
+    # Retain small fluxes even when the storage ratio rounds to one.
+    drainage = -initial * expm1(log_ratio)
+    return initial - drainage, (excess + drainage) / dt
 end
 
 """

@@ -649,3 +649,165 @@ end
     @test ds["vwc"][:, 1, 1] != ds["vwc"][:, 2, 1]
     Wflow.close_files(model; delete_output = false)
 end
+
+@testitem "unit: grid output converts active cells and clears stale values" begin
+    sel = [CartesianIndex(2, 1), CartesianIndex(1, 2)]
+    dt = 86400.0
+    for T in (Float32, Float64)
+        buffer = ones(T, 2, 2)
+        temp = [291.22, 257.14, 9999.0]
+        Wflow.scatter_grid!(buffer, temp, sel, Wflow.ABSOLUTE_DEGREES, dt, nothing)
+        @test buffer[sel] == T.(temp[1:2] .- 273.15)
+        @test isnan(buffer[1, 1]) && isnan(buffer[2, 2])
+        layered = [Wflow.SVector(0.0, 1.234e-8)]
+        Wflow.scatter_grid!(buffer, layered, sel[1:1], Wflow.MM_PER_DT, dt, 2)
+        @test buffer[sel[1]] == T(Wflow.from_SI(layered[1][2], Wflow.MM_PER_DT; dt_val = dt))
+        @test count(isnan, buffer) == 3
+    end
+end
+
+@testitem "unit: meteorological forcing buffers" begin
+    using Dates: Hour
+    using NCDatasets: NCDataset, defDim, defVar
+    using Statistics: mean
+
+    mktempdir() do dir
+        paths = [joinpath(dir, "part$i.nc") for i in 1:2]
+        for (i, path) in enumerate(paths)
+            NCDataset(path, "c") do ds
+                defDim(ds, "x", 3)
+                defDim(ds, "y", 2)
+                defDim(ds, "time", 2)
+                defVar(ds, "x", Float64, ("x",))[:] = i == 1 ? [1, 2, 3] : [3, 2, 1]
+                defVar(ds, "y", Float64, ("y",))[:] = [2, 1]
+                defVar(
+                    ds, "time", Float64, ("time",);
+                    attrib = ["units" => "days since 2000-01-01"],
+                )[:] = [2i - 1, 2i]
+                dims = i == 1 ? ("x", "y", "time") : ("y", "x", "time")
+                field = defVar(ds, "met", Float32, dims; fillvalue = -999.0f0)
+                field[:, :, :] = reshape(collect(Float32, 1:12) .+ i, size(field))
+                field[1, 1, 2] = missing
+                defVar(ds, "other", Float32, ("time", "x", "y"))
+            end
+        end
+
+        rolling, times = Wflow.RollingDataset(reverse(paths))
+        try
+            @test Wflow.forcing_time_index(times, times[1] + Hour(6)) == 2
+            @test_throws DomainError Wflow.forcing_time_index(times, times[1] - Hour(1))
+            @test_throws DomainError Wflow.forcing_time_index(times, times[end] + Hour(1))
+            @test isnothing(Wflow.forcing_buffer(rolling.dataset, "other"))
+            var = Wflow.InputEntry(;
+                netcdf_variable_name = "met", scale = [1 / 24], offset = [-1.7],
+            )
+            dt = 3600.0
+            for index in (1, 2, 3, 4, 1)
+                old_file = rolling.file_index
+                ds, local_index = Wflow.dataset_index!(rolling, index)
+                if old_file != rolling.file_index
+                    @test isempty(rolling.buffers)
+                end
+                buffer = get!(rolling.buffers, "met") do
+                    Wflow.forcing_buffer(ds, "met")
+                end
+                @test !isnothing(buffer)
+                for par in (Wflow.mover_params..., "atmosphere_air__temperature")
+                    meta = Wflow.get_metadata(par, Wflow.LandHydrologySBM)
+                    reference = Wflow.get_at(ds, var, meta, local_index, dt)
+                    sel = findall(!ismissing, reference)
+                    move = par in Wflow.mover_params
+                    coverage = move ? [sel[1:2]] : nothing
+                    reservoir = move ? zeros(1) : nothing
+                    actual = Wflow.read_meteorology!(
+                        buffer, local_index, var, meta, dt, times[index], sel, coverage, reservoir,
+                    )
+                    if move
+                        @test only(reservoir) === mean(reference[only(coverage)])
+                        reference[only(coverage)] .= 0
+                    end
+                    @test isequal(actual, reference[sel])
+                    if local_index == 2
+                        @test_throws ArgumentError Wflow.read_meteorology!(
+                            buffer, local_index, var, meta, dt, times[index],
+                            findall(ismissing, reference), nothing, nothing,
+                        )
+                    end
+                end
+            end
+        finally
+            close(rolling)
+        end
+        @test isempty(rolling.buffers)
+    end
+end
+
+@testitem "unit: output selections preserve gauge order and layer reductions" begin
+    using Statistics: mean
+
+    for nlayer in (1, 3)
+        values = [Wflow.SVector{nlayer}(ntuple(j -> 0.1 * i + j, nlayer)) for i in 1:33]
+        for layer in 1:nlayer
+            expected = getindex.(values, layer)
+            selected = Wflow.output_layer(values, layer, (; reducer = nothing, map = nothing))
+            @test selected == expected
+            @test Base.mightalias(selected, values)
+            @test Wflow.output_layer(view(values, :), layer, (;)) == expected
+            gauge = Wflow.map_output_reducer(only, [[8], [3], [10]])
+            @test gauge(selected) == expected[[8, 3, 10]]
+            groups = [[5, 7, 10], [15, 12, 1]]
+            @test Wflow.map_output_reducer(mean, groups)(selected) ==
+                [mean(expected[group]) for group in groups]
+            @test_throws ArgumentError Wflow.map_output_reducer(only, groups)(selected)
+            domain = Wflow.output_layer(values, layer, (; reducer = mean, map = nothing))
+            @test domain isa Vector{Float64}
+            @test sum(domain) == sum(expected)
+        end
+    end
+end
+
+@testitem "unit: grid buffer reuse across variables, layers and changing masks" begin
+    dt = 86400.0
+    sel = [CartesianIndex(1, 1), CartesianIndex(2, 2)]
+    for T in (Float32, Float64)
+        buffer = ones(T, 2, 2)
+        grid = zeros(T, 2, 2, 2)
+        layered = zeros(T, 2, 2, 2, 1)
+        data = [Wflow.SVector(1.25, 0.5), Wflow.SVector(0.01, -0.1)]
+        Wflow.write_grid_variable!(buffer, grid, [1.0, 2.0], sel, Wflow.MM, dt, 1)
+        Wflow.write_grid_variable!(buffer, layered, data, sel, Wflow.MM, dt, 1, false)
+        Wflow.write_grid_variable!(buffer, grid, [4.0], sel[2:2], Wflow.MM, dt, 2)
+        @test isequal(grid[:, :, 1], T[1000 NaN; NaN 2000])
+        @test isequal(grid[:, :, 2], T[NaN NaN; NaN 4000])
+        @test isequal(layered[:, :, 1, 1], T[1250 NaN; NaN 10])
+        @test isequal(layered[:, :, 2, 1], T[500 NaN; NaN -100])
+    end
+end
+
+@testitem "unit: grid compression applies to ordinary and layered variables" begin
+    using NCDatasets: deflate, variable
+
+    parameters = Dict(
+        "flat" => (; vector = [1.0], unit = Wflow.MM),
+        "layers" => (; vector = [Wflow.SVector(1.0, 2.0)], unit = Wflow.MM),
+    )
+    extra_dim = (; name = "layer", value = [1.0, 2.0])
+    mktempdir() do dir
+        for level in (0, 1)
+            ds = Wflow.setup_grid_netcdf(
+                joinpath(dir, "output_$level.nc"), [1.0, 2.0], [3.0, 4.0], parameters,
+                "standard", "days since 2000-01-01", extra_dim, false; deflatelevel = level,
+            )
+            try
+                for name in keys(parameters)
+                    shuffle, enabled, actual = deflate(variable(ds, name))
+                    @test enabled == (level > 0)
+                    @test shuffle == (level > 0)
+                    @test actual == level
+                end
+            finally
+                close(ds)
+            end
+        end
+    end
+end

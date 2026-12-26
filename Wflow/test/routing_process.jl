@@ -1,3 +1,34 @@
+@testitem "unit: contiguous upstream rows" begin
+    using Graphs: DiGraph, add_edge!, topological_sort_by_dfs, inneighbors
+
+    graph = DiGraph(5)
+    for (source, target) in ((1, 4), (2, 4), (3, 4), (4, 5))
+        add_edge!(graph, source, target)
+    end
+    excluded = [false, true, false, false, false]
+    packed = Wflow.filter_upstream_nodes(graph, excluded)
+    expected = [
+        filter(i -> !excluded[i], inneighbors(graph, v)) for v in topological_sort_by_dfs(graph)
+    ]
+    @test packed == expected
+    @test all(row -> parent(row) === packed.sources, packed)
+    @test_throws BoundsError packed[0]
+    @test_throws BoundsError packed[length(packed) + 1]
+    @test isempty(Wflow.NetworkLand().upstream_nodes)
+    @test Wflow.NetworkRiver(; upstream_nodes = [[], [1]]).upstream_nodes == [Int[], [1]]
+end
+
+@testitem "unit: split upstream discharge" begin
+    q = [0.125, 1.75, 4.0, 1.0e-8]
+    fraction = [0.0, 0.3, 1.0, 0.99]
+    for upstream in (Int[], [1], [3], [4, 2, 1, 3])
+        land, river = Wflow.split_upstream_flow(q, fraction, upstream)
+        @test land == Wflow.sum_at(i -> q[i] * (1.0 - fraction[i]), upstream)
+        @test river == Wflow.sum_at(i -> q[i] * fraction[i], upstream)
+        @test land + river ≈ sum(q[upstream])
+    end
+end
+
 @testitem "unit: kinematic_wave" begin
     alpha = 2.586
     dt = 600.0
@@ -17,6 +48,39 @@
     q_prev = 0.0
     q_lat = 0.0
     @test Wflow.kinematic_wave(q_in, q_prev, q_lat, alpha, dt, dx) == (0.0, 0.0)
+
+    # A net loss can pin Newton iteration to the flow floor.
+    u = Wflow.KIN_WAVE_MIN_FLOW_QROOT
+    u3 = u * u * u
+    @test Wflow.kinematic_wave(0.0, 0.01, -1.0, alpha, dt, dx) ==
+        (u3 * u * u, alpha * u3)
+    @test Wflow.kinematic_wave(0.0, 0.01, -0.01, alpha, dt, dx) == (0.0, 0.0)
+end
+
+@testitem "unit: kinematic_wave_halley" begin
+    for (q_in, q_prev, q_lat, alpha, dt, dx) in (
+            (1.104e-6, 0.0, 1.142e-6, 2.586, 600.0, 1061.375),
+            (10.0, 8.0, -0.001, 1.5, 3600.0, 500.0),
+            (1.0e4, 0.01, 0.1, 0.001, 86400.0, 10.0),
+            (0.0, 1.0, 0.0, 1.0e3, 60.0, 1.0e4),
+        )
+        q, area = Wflow.kinematic_wave_halley(q_in, q_prev, q_lat, alpha, dt, dx)
+        u_prev = q_prev > 0.0 ? Wflow.pow(q_prev, 0.2) : 0.0
+        rhs = dt / dx * q_in + alpha * u_prev * u_prev * u_prev + dt * q_lat
+        @test dt / dx * q + area ≈ rhs rtol = 2.0e-15
+        @test area ≈ alpha * q^0.6 rtol = 5.0e-15
+    end
+
+    for args in (
+            (0.0, 0.0, 0.0, 1.0, 60.0, 10.0),
+            (0.0, 0.01, -0.01, 1.0, 60.0, 10.0),
+            (0.0, 0.01, -1.0, 1.0, 60.0, 10.0),
+            (1.0e-16, 0.0, 0.0, 1.0, 60.0, 10.0),
+            (1.0, 0.0, 0.0, 1.0e30, 60.0, 10.0),
+            (NaN, 1.0, 0.0, 1.0, 60.0, 10.0),
+        )
+        @test isequal(Wflow.kinematic_wave_halley(args...), Wflow.kinematic_wave(args...))
+    end
 end
 
 @testitem "unit: ssf_celerity" begin
@@ -45,6 +109,51 @@ end
 
     @test Wflow.kw_ssf_newton_raphson(ssf, constant_term, celerity, dt, dx) ≈
         0.01090947420564454
+
+    # A dry cell with zero celerity produces an indeterminate Newton step.
+    @test Wflow.kw_ssf_newton_raphson(ssf, constant_term, 0.0, dt, dx) ==
+        Wflow.KIN_WAVE_MIN_FLOW
+
+    # A negative right-hand side cannot have a positive root.
+    for initial in (0.1, Wflow.KIN_WAVE_MIN_FLOW)
+        @test Wflow.kw_ssf_newton_raphson(initial, -1.0, celerity, dt, dx) ==
+            Wflow.KIN_WAVE_MIN_FLOW
+    end
+end
+
+@testitem "unit: moving water table at unsaturated layer boundaries" begin
+    using StaticArrays: SVector
+
+    # At the boundary, (0.1 + 0.2) - 0.1 rounds differently from 0.2.
+    layers = SVector(0.1, 0.2, 0.5, NaN)
+    profile = SVector(0.0, 0.1, 0.1 + 0.2, 0.8, NaN)
+    parameters = (;
+        cumulative_layer_depth = [profile], actual_layer_thickness = [layers],
+        theta_fc = [0.25], theta_r = [0.05],
+    )
+    start = 0.2
+    initial = Wflow.set_layerthickness(start, profile, layers)
+    for z in (0.0, profile[2], nextfloat(profile[2]), 0.15, start, 0.25,
+            prevfloat(profile[3]), profile[3], nextfloat(profile[3]))
+        variables = (;
+            n_unsatlayers = [2], unsaturated_layer_thickness = [initial],
+            unsaturated_layer_depth = [SVector(0.015, 0.01, 0.0, 0.0)],
+            water_table_depth = [start],
+        )
+        Wflow.update_ustorelayerdepth!((; parameters, variables), start, z, 1)
+        expected = Wflow.set_layerthickness(z, profile, layers)
+        @test isequal(only(variables.unsaturated_layer_thickness), expected)
+        @test only(variables.n_unsatlayers) == Wflow.number_of_active_layers(expected)
+        @test only(variables.water_table_depth) == z
+        depth = if z <= profile[2]
+            0.0
+        elseif z < start
+            (expected[2] / initial[2]) * 0.01
+        else
+            0.01 + (expected[2] - initial[2]) * (0.25 - 0.05)
+        end
+        @test only(variables.unsaturated_layer_depth)[2] == depth
+    end
 end
 
 @testitem "kinematic wave overland flow" begin
@@ -1549,4 +1658,87 @@ end
     overland_flow_model.variables.qx0 .= overland_flow_model.variables.qx
     Wflow.update_directional_flow!(overland_flow_model, domain, 2, dt, is_x_direction)
     @test overland_flow_model.variables.qx[2] != 0.0
+end
+
+@testitem "unit: kinematic wave batches" begin
+    n = 35
+    rows = [Int[] for _ in 1:n]
+    rows[34] = [1, 33]
+    rows[35] = [34, 2]
+    network = Wflow.NetworkLand(;
+        order = collect(1:n),
+        upstream_nodes = rows,
+        order_of_subdomains = [[1]],
+        order_subdomain = [collect(1:n)],
+        subdomain_indices = [collect(1:n)],
+    )
+    @test Wflow.wave_batches(network) == [collect(1:32), [33], [34], [35]]
+    withenv("WFLOW_WAVE_LIB" => nothing) do
+        @test isnothing(Wflow.wave_batch_plan(network))
+    end
+    plan = Wflow.wave_batch_plan(network)
+    if !isnothing(plan)
+        domain = Wflow.DomainLand(;
+            network,
+            parameters = Wflow.LandParameters(;
+                surface_flow_width = fill(10.0, n),
+                flow_length = fill(100.0, n),
+                flow_fraction_to_river = fill(0.1, n),
+            ),
+        )
+        function make_model(batch)
+            parameters = Wflow.OverlandFlowParameters(;
+                flow = Wflow.ManningFlowParameters(;
+                    slope = fill(0.01, n), mannings_n = fill(0.072, n),
+                    alpha_pow = 0.4, alpha_term = fill(0.41, n), alpha = fill(2.5, n),
+                ),
+                max_depression_depth = zeros(n),
+            )
+            boundary_conditions = Wflow.LandFlowBC(; n)
+            boundary_conditions.inwater .= 0.01
+            boundary_conditions.inwater[32] = 0.0
+            boundary_conditions.inwater[33] = -1.0e-6
+            return Wflow.OverlandFlowModel(;
+                routing_method = Wflow.KinematicWave(),
+                timestepping = Wflow.TimeStepping(;
+                    adaptive = false, dt_fixed = 300.0, use_halley = true, wave_batch = batch,
+                ),
+                boundary_conditions, parameters,
+                variables = Wflow.OverLandFlowVariables(; n),
+            )
+        end
+        a, b = make_model(nothing), make_model(plan)
+        # Exact fixed chains, a partial final step and a long interval.
+        for dt in (3600.0, 750.0, 600.0, 19200.0, 19500.0)
+            for model in (a, b)
+                Wflow.update_overland_flow_model!(model, domain, dt)
+            end
+            for field in (:q, :h, :storage, :qin, :to_river_average, :q_average, :qin_average)
+                @test getfield(a.variables, field) ≈ getfield(b.variables, field) rtol = 1.0e-12
+            end
+        end
+    end
+end
+
+@testitem "unit: subsurface substeps preserve decimal rounding around thresholds" begin
+    reference(change) = Int(ceil(round(change / 0.1; sigdigits = 12)))
+    for n in (0, 1, 2, 10, 99, 100, 999, 10000, 10^9)
+        threshold = 0.1 * n
+        for change in (prevfloat(threshold), threshold, nextfloat(threshold),
+                threshold * (1 + 4e-12), threshold * (1 + 2e-11))
+            change < 0 && continue
+            @test Wflow.ssf_substeps(change) == reference(change)
+        end
+    end
+end
+
+@testitem "unit: subsurface Newton two-cycle parity" begin
+    # Odd and even entry iterations can land on different adjacent Float64s.
+    # Values below are the original solver's results after its 3001 updates.
+    @test Wflow.kw_ssf_newton_raphson(
+        0.001110988415818749, 770719.44713963, 7.577450539020544e-10, 86400.0, 800.0,
+    ) == 0.0005840088012229641
+    @test Wflow.kw_ssf_newton_raphson(
+        0.0010164025232027912, 1.0192162050686484e6, 5.719910792842676e-10, 86400.0, 800.0,
+    ) == 0.0005829825411474639
 end

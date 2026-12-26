@@ -1,3 +1,6 @@
+include("wave_batch.jl")
+include("river_batch.jl")
+
 # constant in Manning's equation [-]
 const BETA_KINWAVE = 0.6
 
@@ -117,6 +120,10 @@ function init_kinematic_wave_river_flow(
     n = length(indices)
 
     timestepping = init_kinematic_wave_timestepping(config, n; domain = "river")
+
+    if timestepping.use_halley && Threads.nthreads() == 1 && !config.model.floodplain_1d__flag
+        @reset timestepping.wave_batch = river_batch_plan(domain.network, reservoir)
+    end
 
     allocation =
         do_water_demand(config) ? AllocationRiverModel(; n) : NoAllocationRiverModel(n)
@@ -243,6 +250,9 @@ function init_kinematic_wave_overland_flow(
 
     variables = OverLandFlowVariables(; n)
     parameters = OverlandFlowParameters(dataset, config, domain)
+    if timestepping.use_halley && Threads.nthreads() == 1
+        @reset timestepping.wave_batch = wave_batch_plan(domain.network)
+    end
     boundary_conditions = LandFlowBC(; n)
     routing_method = KinematicWave()
 
@@ -333,6 +343,16 @@ function kinwave_land_update!(
         domain::DomainLand,
         dt::Float64,
     )
+    solve_wave = overland_flow_model.timestepping.use_halley ? kinematic_wave_halley : kinematic_wave
+    return kinwave_land_update!(overland_flow_model, domain, dt, solve_wave)
+end
+
+function kinwave_land_update!(
+        overland_flow_model::OverlandFlowModel{<:KinematicWave},
+        domain::DomainLand,
+        dt::Float64,
+        solve_wave::F,
+    ) where {F}
     (; order_of_subdomains, order_subdomain, subdomain_indices, upstream_nodes) =
         domain.network
 
@@ -342,7 +362,6 @@ function kinwave_land_update!(
     (; surface_flow_width, flow_length, flow_fraction_to_river) = domain.parameters
 
     ns = length(order_of_subdomains)
-    qin .= 0.0
     for k in 1:ns
         threaded_foreach(eachindex(order_of_subdomains[k]); basesize = 1) do i
             m = order_of_subdomains[k][i]
@@ -351,15 +370,10 @@ function kinwave_land_update!(
                 # goes to the river (flow_fraction_to_river) and part goes to the surface
                 # flow reservoir (1.0 - flow_fraction_to_river), upstream nodes with a
                 # reservoir are excluded
-                to_river_cumulative[v] +=
-                    sum_at(i -> q[i] * flow_fraction_to_river[i], upstream_nodes[n]) * dt
-
-                if surface_flow_width[v] > 0.0
-                    qin[v] = sum_at(
-                        i -> q[i] * (1.0 - flow_fraction_to_river[i]),
-                        upstream_nodes[n],
-                    )
-                end
+                continuing, diverted =
+                    split_upstream_flow(q, flow_fraction_to_river, upstream_nodes[n])
+                to_river_cumulative[v] += diverted * dt
+                qin[v] = surface_flow_width[v] > 0.0 ? continuing : 0.0
 
                 # surface depression storage: water depth `h` up to `max_depression_depth` is
                 # retained in surface depressions (depression water depth =
@@ -393,7 +407,7 @@ function kinwave_land_update!(
                 end
 
                 q[v], flow_area =
-                    kinematic_wave(qin_eff, q[v], qlat_eff, alpha[v], dt, flow_length[v])
+                    solve_wave(qin_eff, q[v], qlat_eff, alpha[v], dt, flow_length[v])
 
                 # update h (flowing water depth and depression water depth), only if flow
                 # width > 0.0
@@ -434,7 +448,6 @@ function update_overland_flow_model!(
         reinfiltration_average,
         reinfiltration_cumulative,
     ) = overland_flow_model.variables
-    (; adaptive) = overland_flow_model.timestepping
 
     @. qlat = inwater / flow_length
 
@@ -442,14 +455,22 @@ function update_overland_flow_model!(
     qin_cumulative .= 0.0
     to_river_cumulative .= 0.0
 
-    t = 0.0
-    while t < dt
-        dt_s =
-            adaptive ? stable_timestep(overland_flow_model, flow_length, 0.02) :
-            overland_flow_model.timestepping.dt_fixed
-        dt_s = check_timestepsize(dt_s, t, dt)
-        kinwave_land_update!(overland_flow_model, domain, dt_s)
-        t += dt_s
+    plan = overland_flow_model.timestepping.wave_batch
+    if isnothing(plan) || any(>(0.0), overland_flow_model.parameters.max_depression_depth)
+        route_overland_steps!(overland_flow_model, domain, dt, nothing, C_NULL)
+    else
+        Libdl.dlopen(plan.path) do handle
+            timing = overland_flow_model.timestepping
+            chain = fixed_chain(handle, timing, dt)
+            if !isnothing(chain)
+                return batch_overland_chain!(
+                    overland_flow_model, domain, timing.dt_fixed,
+                    Int(dt / timing.dt_fixed), plan, chain,
+                )
+            end
+            kernel = Libdl.dlsym(handle, :wave_batch)
+            route_overland_steps!(overland_flow_model, domain, dt, plan, kernel)
+        end
     end
 
     @. q_average = q_cumulative / dt
@@ -458,6 +479,25 @@ function update_overland_flow_model!(
     # `reinfiltration_cumulative` is populated in `update_overland_flow_and_depth!` before
     # this routing update; convert the accumulated volume to an average flow rate here.
     @. reinfiltration_average = reinfiltration_cumulative / dt
+    return nothing
+end
+
+function route_overland_steps!(overland_flow_model, domain, dt, plan, kernel)
+    (; adaptive) = overland_flow_model.timestepping
+    (; flow_length) = domain.parameters
+    t = 0.0
+    while t < dt
+        dt_s =
+            adaptive ? stable_timestep(overland_flow_model, flow_length, 0.02) :
+            overland_flow_model.timestepping.dt_fixed
+        dt_s = check_timestepsize(dt_s, t, dt)
+        if isnothing(plan)
+            kinwave_land_update!(overland_flow_model, domain, dt_s)
+        else
+            batch_overland_step!(overland_flow_model, domain, dt_s, plan, kernel)
+        end
+        t += dt_s
+    end
     return nothing
 end
 
@@ -572,6 +612,16 @@ function kinwave_river_update!(
         domain::DomainRiver,
         dt::Float64,
     )
+    solve_wave = river_flow_model.timestepping.use_halley ? kinematic_wave_halley : kinematic_wave
+    return kinwave_river_update!(river_flow_model, domain, dt, solve_wave)
+end
+
+function kinwave_river_update!(
+        river_flow_model::RiverFlowModel{<:KinematicWave},
+        domain::DomainRiver,
+        dt::Float64,
+        solve_wave::F,
+    ) where {F}
     (; order_of_subdomains, order_subdomain, subdomain_indices, upstream_nodes) =
         domain.network
 
@@ -613,7 +663,7 @@ function kinwave_river_update!(
                     _inflow += floodplain_water_exchange[v] / flow_length[v]
                 end
 
-                q[v], flow_area = kinematic_wave(
+                q[v], flow_area = solve_wave(
                     qin[v],
                     q[v],
                     qlat[v] + _inflow,
@@ -699,7 +749,7 @@ function update_river_flow_model!(
     (; reservoir, inwater) = river_flow_model.boundary_conditions
     (; flow_length) = domain.river.parameters
     (; qlat, qin_average, qin_cumulative) = river_flow_model.variables
-    (; adaptive) = river_flow_model.timestepping
+    (; wave_batch) = river_flow_model.timestepping
     (; dt) = clock
 
     @. qlat = inwater / flow_length
@@ -712,16 +762,23 @@ function update_river_flow_model!(
         floodplain.variables.qin_cumulative .= 0.0
     end
 
-    t = 0.0
-    while t < dt
-        dt_s =
-            adaptive ? stable_timestep(river_flow_model, flow_length, 0.05) :
-            river_flow_model.timestepping.dt_fixed
-        dt_s = check_timestepsize(dt_s, t, dt)
-        river_channel_floodplain_exchange!(river_flow_model, domain.river.parameters, dt_s)
-        kinwave_river_update!(river_flow_model, domain.river, dt_s)
-        update_floodplain_model!(river_flow_model, domain.river, dt_s)
-        t += dt_s
+    # Negative external inflows are limited by the evolving channel storage.
+    if isnothing(wave_batch) || any(<(0.0), river_flow_model.boundary_conditions.external_inflow)
+        route_river_steps!(river_flow_model, domain, dt, nothing, C_NULL)
+    else
+        Libdl.dlopen(wave_batch.path) do handle
+            timing = river_flow_model.timestepping
+            chain = fixed_chain(handle, timing, dt)
+            if !isnothing(chain)
+                front = Libdl.dlsym(handle, :wave_front; throw_error = false)
+                return batch_river_chain!(
+                    river_flow_model, domain.river, timing.dt_fixed,
+                    Int(dt / timing.dt_fixed), wave_batch, chain, something(front, C_NULL),
+                )
+            end
+            kernel = Libdl.dlsym(handle, :wave_batch)
+            route_river_steps!(river_flow_model, domain, dt, wave_batch, kernel)
+        end
     end
 
     average_reservoir_vars!(reservoir, dt)
@@ -736,6 +793,28 @@ function update_river_flow_model!(
         @. v_river.q_average = v_river.q_channel_average + v_floodplain.q_average
         @. v_floodplain.qin_average = v_floodplain.qin_cumulative / dt
         @. v_river.qin_average = v_river.qin_average + v_floodplain.qin_average
+    end
+
+    return nothing
+end
+
+function route_river_steps!(river_flow_model, domain, dt, plan, kernel)
+    (; adaptive) = river_flow_model.timestepping
+    (; flow_length) = domain.river.parameters
+    t = 0.0
+    while t < dt
+        dt_s =
+            adaptive ? stable_timestep(river_flow_model, flow_length, 0.05) :
+            river_flow_model.timestepping.dt_fixed
+        dt_s = check_timestepsize(dt_s, t, dt)
+        river_channel_floodplain_exchange!(river_flow_model, domain.river.parameters, dt_s)
+        if isnothing(plan)
+            kinwave_river_update!(river_flow_model, domain.river, dt_s)
+        else
+            batch_river_step!(river_flow_model, domain.river, dt_s, plan, kernel)
+        end
+        update_floodplain_model!(river_flow_model, domain.river, dt_s)
+        t += dt_s
     end
 
     return nothing

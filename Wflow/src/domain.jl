@@ -127,6 +127,11 @@ function Domain(dataset::NCDataset, config::Config, ::Union{SbmModel, SbmGwfMode
             subsurface_routing(config) == RoutingType.kinematic_wave
         @reset network_land.upstream_nodes =
             filter_upstream_nodes(network_land.graph, pits[network_land.indices])
+        if Threads.nthreads() == 1
+            rows = land_routing_rows(network_land)
+            @reset network_land.subdomain_indices = [rows]
+            @reset network_land.order_subdomain = [network_land.order[rows]]
+        end
     end
     if land_routing == RoutingType.local_inertial
         @reset network_land.edge_indices = EdgeConnectivity(network_land)

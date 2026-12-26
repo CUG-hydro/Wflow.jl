@@ -31,6 +31,7 @@ The Tables in this subsection show the available models settings for the model t
 | `snow_gravitational_transport__flag` | Include gravitational lateral snow transport | - | `false` |
 | `glacier__flag` | Include glacier modelling | - | `false` |
 | `soil_infiltration_reduction__flag` | Enable reduction factor applied to the soil infiltration capacity | - | `false` |
+| `soil_analytical_drainage__flag` | Integrate unsaturated drainage analytically with fixed layer properties. This changes the numerical solution and can affect calibrated flows. | - | `false` |
 | `soil_layer__thickness` | Thickness of soil layers | mm | [100, 300, 800] |
 | `saturated_hydraulic_conductivity_profile` | Saturated hydraulic conductivity depth profile for `SBM` `soil` model (also used for kinematic wave lateral subsurface flow) | - | "exponential" |
 | `land_surface_temperature__flag` | Include land surface temperature modelling | - | `false` |
@@ -51,6 +52,7 @@ The Tables in this subsection show the available models settings for the model t
 | `pit__flag` | Include pits for kinematic wave flow continuous at subbasin only (upstream of provided pit locations)  | - | `false` |
 | `river_streamorder__min_count` | Minimum stream order to delineate subbasins for river domain (for multi-threading computing purposes)  | - | 6 |
 | `land_streamorder__min_count` | Minimum stream order to delineate subbasins for land domain (for multi-threading computing purposes)  | - | 5 |
+| `kinematic_wave__halley_flag` | Use the experimental Halley solver for surface kinematic waves. The choice of solver can change discharge and adaptive timesteps. | - | `false` |
 | `kinematic_wave__adaptive_time_step_flag` | Enable kinematic wave adaptive (internal) time stepping  | - | `false` |
 | `river_kinematic_wave__time_step` | Enable kinematic wave fixed internal time stepping for river domain (`kinematic_wave__adaptive_time_step_flag` = `false`) | s | 900.0 |
 | `land_kinematic_wave__time_step` | Enable kinematic wave fixed internal time stepping for land domain (`kinematic_wave__adaptive_time_step_flag` = `false`) | s | 3600.0 |

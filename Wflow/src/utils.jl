@@ -60,13 +60,20 @@ end
 function filter_upstream_nodes(
         graph::SimpleDiGraph{Int},
         vec_logical::Vector{Bool},
-    )::Vector{Vector{Int}}
-    upstream_nodes = Vector{Int}[]
+    )::UpstreamNodes
+    offsets = Int[1]
+    sources = Int[]
+    sizehint!(offsets, nv(graph) + 1)
+    sizehint!(sources, ne(graph))
     for v in topological_sort_by_dfs(graph)
-        ups_nodes = inneighbors(graph, v)
-        push!(upstream_nodes, filter(i -> !vec_logical[i], ups_nodes))
+        for source in inneighbors(graph, v)
+            if !vec_logical[source]
+                push!(sources, source)
+            end
+        end
+        push!(offsets, length(sources) + 1)
     end
-    return upstream_nodes
+    return UpstreamNodes(offsets, sources)
 end
 
 """
@@ -390,15 +397,17 @@ function set_layerthickness(
         cum_depth::SVector,
         thickness::SVector{N, Float64},
     )::SVector{N, Float64} where {N}
-    thicknesslayers = thickness .* MISSING_VALUE
-    for i in 1:length(thicknesslayers)
+    # Construct the immutable vector once, with a compile-time index for each layer.
+    layers = ntuple(Val(N)) do i
         if reference_depth > cum_depth[i + 1]
-            thicknesslayers = setindex(thicknesslayers, thickness[i], i)
+            thickness[i]
         elseif reference_depth - cum_depth[i] > 0.0
-            thicknesslayers = setindex(thicknesslayers, reference_depth - cum_depth[i], i)
+            reference_depth - cum_depth[i]
+        else
+            MISSING_VALUE
         end
     end
-    return thicknesslayers
+    return SVector{N, Float64}(layers)
 end
 
 function number_of_active_layers(thickness::SVector)::Int

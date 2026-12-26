@@ -172,6 +172,20 @@ end
     @test soil_model.variables.unsaturated_layer_depth[1] ≈
         SVector(0.0013083267609636298, 0.00020814799974448514, 0.0, 0.0, 0.0, 0.0)
     @test soil_model.variables.transfer[1] ≈ 8.065015493937412e-15
+
+    v = soil_model.variables
+    storage = v.unsaturated_layer_depth[1]
+    v.n_unsatlayers[1] = 1
+    Wflow.unsaturated_zone_flow!(soil_model, dt)
+    @test v.unsaturated_layer_depth[1][2:end] == storage[2:end]
+    @test storage[1] + v.infiltration[1] * dt ≈
+        v.unsaturated_layer_depth[1][1] + v.transfer[1] * dt
+
+    storage = v.unsaturated_layer_depth[1]
+    v.n_unsatlayers[1] = 0
+    Wflow.unsaturated_zone_flow!(soil_model, dt)
+    @test v.transfer[1] == 0.0
+    @test v.unsaturated_layer_depth[1] == storage
 end
 
 @testitem "unit: soil_evaporation!" begin
@@ -258,6 +272,37 @@ end
     @test soil_model.variables.actual_evaporation_saturated_zone[1] ≈ 0.0
     @test soil_model.variables.drainable_water_depth[1] ≈ 0.07240310797113221
     @test soil_model.variables.transpiration[1] ≈ 5.965093586654767e-10
+
+    # Clear fluxes from the previous step while keeping both stores unchanged.
+    v = soil_model.variables
+    storage = v.unsaturated_layer_depth[1]
+    drainable = v.drainable_water_depth[1]
+    v.h3[1] = -4.0
+    v.actual_evaporation_saturated_zone[1] = 1.0e-8
+    soil_model.boundary_conditions.potential_transpiration[1] = 0.0
+    Wflow.transpiration!(soil_model, dt)
+    @test v.h3[1] == -10.0
+    @test iszero(v.actual_evaporation_unsaturated_store[1])
+    @test iszero(v.actual_evaporation_saturated_zone[1])
+    @test iszero(v.transpiration[1])
+    @test v.unsaturated_layer_depth[1] == storage
+    @test v.drainable_water_depth[1] == drainable
+
+    # Roundoff after evaporation can leave a small negative store at zero demand.
+    residual = -2.0^-115
+    v.unsaturated_layer_depth[1] = Base.setindex(storage, residual, 1)
+    Wflow.transpiration!(soil_model, dt)
+    @test v.actual_evaporation_unsaturated_store[1] == residual / dt
+    @test v.unsaturated_layer_depth[1][1] == residual - (residual / dt) * dt
+    v.unsaturated_layer_depth[1] = storage
+    v.drainable_water_depth[1] = drainable
+
+    # Zero root fraction in a wet layer leaves its water available for later steps.
+    soil_model.parameters.rootfraction[1] = SVector(1.0, 0.0, 0.0, 0.0)
+    soil_model.boundary_conditions.potential_transpiration[1] = 5.0e-9
+    Wflow.transpiration!(soil_model, dt)
+    @test v.unsaturated_layer_depth[1][1] < storage[1]
+    @test v.unsaturated_layer_depth[1][2] == storage[2]
 end
 
 @testitem "unit: capillary_flux!" begin
@@ -298,6 +343,38 @@ end
     Wflow.capillary_flux!(soil_model, dt)
 
     @test soil_model.variables.actual_capillary_flux[1] ≈ 8.235506588899334e-10
+
+    v = soil_model.variables
+    p = soil_model.parameters
+    # A full bottom layer passes the flux to the next layer only.
+    full = v.unsaturated_layer_thickness[1][N] * (p.theta_s[1] - p.theta_r[1])
+    initial = Base.setindex(v.unsaturated_layer_depth[1], full, N)
+    v.unsaturated_layer_depth[1] = initial
+    Wflow.capillary_flux!(soil_model, dt)
+    added = v.actual_capillary_flux[1] * dt
+    @test added > 0.0
+    @test v.unsaturated_layer_depth[1] == Base.setindex(initial, initial[N - 1] + added, N - 1)
+
+    for field in (
+            v.water_table_depth,
+            v.actual_evaporation_unsaturated_store,
+            v.unsaturated_store_capacity,
+            v.drainable_water_depth,
+            v.n_unsatlayers,
+        )
+        value = field[1]
+        field[1] = 0
+        v.actual_capillary_flux[1] = 1.0
+        v.unsaturated_layer_depth[1] = initial
+        Wflow.capillary_flux!(soil_model, dt)
+        @test iszero(v.actual_capillary_flux[1])
+        @test v.unsaturated_layer_depth[1] == initial
+        field[1] = value
+    end
+    v.water_table_depth[1] = p.cap_hmax[1]
+    Wflow.capillary_flux!(soil_model, dt)
+    @test iszero(v.actual_capillary_flux[1])
+    @test v.unsaturated_layer_depth[1] == initial
 end
 
 @testitem "unit: update_soil_water_storage! SbmSoilModel" begin
@@ -407,4 +484,39 @@ end
     @test soil_model.variables.relative_volumetric_water_content_root_zone[1] ≈
         43.34734038380604
     @test soil_model.variables.total_soil_water_storage[1] ≈ 0.43856081721959095
+end
+
+@testitem "unit: optional vector drainage" begin
+    include("testing_utils.jl")
+    n = 13 # Tail block and columns with no active layers.
+    for dt in (3600.0, 86400.0)
+        model = init_sbm_soil_model(
+            n, 4;
+            unsaturated_layer_thickness = fill(SVector(0.05, 0.1, 0.2, 0.3), n),
+            unsaturated_layer_depth = fill(SVector(0.021, 0.01, 0.0, 0.14), n),
+            n_unsatlayers = [i % 5 for i in 1:n],
+            theta_s = fill(0.5, n), theta_r = fill(0.1, n),
+            kv_profile = Wflow.KvExponential(fill(1.0e-6, n), fill(2.0, n)),
+            vertical_hydraulic_conductivity_factor = fill(SVector(1.0, 0.8, 0.7, 0.2), n),
+            brooks_corey_exponent = fill(SVector(4.0, 6.0, 8.0, 10.0), n),
+            infiltration = fill(1.0e-8, n),
+        )
+        reference = deepcopy(model)
+        withenv("WFLOW_DRAINAGE_LIB" => nothing) do
+            @test !Wflow.try_vector_drainage!(reference, dt)
+            Wflow.unsaturated_zone_flow!(reference, dt, Wflow.analytical_layer_flow)
+        end
+        if !isempty(get(ENV, "WFLOW_DRAINAGE_LIB", ""))
+            @test Wflow.try_vector_drainage!(model, dt)
+        else
+            Wflow.unsaturated_zone_flow!(model, dt, Wflow.analytical_layer_flow)
+        end
+        @test model.variables.transfer ≈ reference.variables.transfer rtol = 1.0e-12
+        @test all(
+            isapprox(a, b; rtol = 1.0e-12) for (a, b) in zip(
+                model.variables.unsaturated_layer_depth,
+                reference.variables.unsaturated_layer_depth,
+            )
+        )
+    end
 end

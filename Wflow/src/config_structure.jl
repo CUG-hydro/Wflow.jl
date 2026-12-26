@@ -70,6 +70,7 @@ end
     snow_gravitational_transport__flag::Bool = false
     glacier__flag::Bool = false
     soil_infiltration_reduction__flag::Bool = false
+    soil_analytical_drainage__flag::Bool = false
     land_surface_water_reinfiltration__flag::Bool = false
     soil_layer__thickness::Vector{Int} = [100, 300, 800]
     saturated_hydraulic_conductivity_profile::VerticalConductivityProfile.T =
@@ -86,6 +87,7 @@ end
     river_streamorder__min_count::Int = 6
     land_streamorder__min_count::Int = 5
     kinematic_wave__adaptive_time_step_flag::Bool = false
+    kinematic_wave__halley_flag::Bool = false
     river_kinematic_wave__time_step::Float64 = 900.0
     land_kinematic_wave__time_step::Float64 = 3600.0
     subsurface_kinematic_wave__time_step::Float64 = 86400.0
