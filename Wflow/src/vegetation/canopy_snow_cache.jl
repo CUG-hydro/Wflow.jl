@@ -111,6 +111,15 @@ function update_canopy_snow!(land, domain, config, dt, cache::CanopySnowCache, t
     return replay_canopy_snow!(land, domain, config, dt, cache, time, true)
 end
 
+# The common replay case is bitwise identical. Use isequal when byte
+# comparison fails to retain its handling of different NaN payloads.
+cached_input_equal(a, b) = isequal(a, b)
+function cached_input_equal(a::Vector{Float64}, b::Vector{Float64})
+    length(a) == length(b) || return false
+    match = ccall(:memcmp, Cint, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t), a, b, sizeof(a))
+    return iszero(match) || isequal(a, b)
+end
+
 function replay_canopy_snow!(land, domain, config, dt, cache, time, diagnostics)
     inputs = canopy_snow_inputs(land)
     outputs = canopy_snow_outputs(land)
@@ -120,7 +129,7 @@ function replay_canopy_snow!(land, domain, config, dt, cache, time, diagnostics)
         update_canopy_snow!(land, domain, config, dt, nothing, time)
         cache.steps[time] = (snapshot, map(copy, outputs))
     else
-        isequal(step[1], inputs) ||
+        all(map(cached_input_equal, step[1], inputs)) ||
             throw(ArgumentError("forcing or incoming canopy/snow state changed at $time"))
         if diagnostics || config.model.water_mass_balance__flag
             foreach(copyto!, outputs, step[2])
