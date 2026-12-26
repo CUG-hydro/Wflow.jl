@@ -1044,21 +1044,23 @@ function transpiration!(soil_model::SbmSoilModel, dt::Float64, cells = 1:soil_mo
                 storage[k] / thickness[k],
                 1.0e-7,
             )
-            head = head_brooks_corey(
-                volumetric_water_content,
-                p.theta_s[i],
-                p.theta_r[i],
-                p.brooks_corey_exponent[i][k],
-                p.air_entry_pressure[i],
-            )
-            alpha = rwu_reduction_feddes(
-                head,
-                p.h1[i],
-                p.h2[i],
-                v.h3[i],
-                p.h4[i],
-                p.alpha_h1[i],
-            )
+            # For S >= 0.55 and 3 < c <= 15, Brooks-Corey gives
+            # h >= hb / 0.55^6 > 38 * hb for a negative air-entry head.
+            # Skip the pressure calculation only inside the Feddes plateau.
+            hb = p.air_entry_pressure[i]
+            c = p.brooks_corey_exponent[i][k]
+            saturation = volumetric_water_content / (p.theta_s[i] - p.theta_r[i])
+            alpha = if saturation >= 0.55 && 3.0 < c <= 15.0 && hb < 0.0 &&
+                    38.0 * hb >= max(v.h3[i], p.h4[i]) && !iszero(p.alpha_h1[i])
+                1.0
+            else
+                head = head_brooks_corey(
+                    volumetric_water_content, p.theta_s[i], p.theta_r[i], c, hb,
+                )
+                rwu_reduction_feddes(
+                    head, p.h1[i], p.h2[i], v.h3[i], p.h4[i], p.alpha_h1[i],
+                )
+            end
             availcap = min(
                 1.0,
                 max(
@@ -1121,24 +1123,19 @@ function actual_infiltration!(soil_model::SbmSoilModel, dt::Float64, cells = 1:s
         # check soil moisture balance per layer
         unsaturated_layer_depth = v.unsaturated_layer_depth[i]
         ustoredepth_excess = 0.0
-        for k in v.n_unsatlayers[i]:-1:1
-            ustoredepth_excess = max(
-                0.0,
-                unsaturated_layer_depth[k] -
-                    v.unsaturated_layer_thickness[i][k] * (p.theta_s[i] - p.theta_r[i]),
-            )
+        active = v.n_unsatlayers[i]
+        thickness = v.unsaturated_layer_thickness[i]
+        porosity = p.theta_s[i] - p.theta_r[i]
+        # Carry surplus to the next shallower layer in a scalar register.
+        # A single write per layer replaces the two successive updates.
+        for k in length(unsaturated_layer_depth):-1:1
+            k > active && continue
+            depth = unsaturated_layer_depth[k]
+            k < active && (depth += ustoredepth_excess)
+            ustoredepth_excess = max(0.0, depth - thickness[k] * porosity)
             unsaturated_layer_depth = setindex(
-                unsaturated_layer_depth,
-                unsaturated_layer_depth[k] - ustoredepth_excess,
-                k,
+                unsaturated_layer_depth, depth - ustoredepth_excess, k,
             )
-            if k > 1
-                unsaturated_layer_depth = setindex(
-                    unsaturated_layer_depth,
-                    unsaturated_layer_depth[k - 1] + ustoredepth_excess,
-                    k - 1,
-                )
-            end
         end
         v.unsaturated_layer_depth[i] = unsaturated_layer_depth
         v.actual_infiltration[i] = v.infiltration[i] - ustoredepth_excess / dt
@@ -1242,6 +1239,17 @@ function leakage!(soil_model::SbmSoilModel, dt::Float64, cells = 1:soil_model.n)
     p = soil_model.parameters
 
     threaded_foreach(cells; basesize = 1000) do i
+        # With a finite conductivity prefactor and nonnegative attenuation,
+        # a zero leakage cap wins even for a dry cell. Keep the general
+        # expression for invalid columns so NaNs still propagate.
+        if p.kv_profile isa KvExponential && iszero(p.maximum_leakage[i]) &&
+                isfinite(v.drainable_water_depth[i]) && isfinite(dt) && dt > 0.0 &&
+                isfinite(p.vertical_hydraulic_conductivity_factor[i][p.number_of_layers[i]] *
+                    p.kv_profile.kv_0[i]) &&
+                p.kv_profile.hydraulic_conductivity_scale_parameter[i] * p.soil_thickness[i] >= 0.0
+            v.actual_leakage[i] = 0.0
+            return nothing
+        end
         deepksat = hydraulic_conductivity_at_depth(
             p.kv_profile,
             p.vertical_hydraulic_conductivity_factor,
@@ -1561,21 +1569,21 @@ function update_diagnostic_vars!(soil_model::SbmSoilModel)
         actual_layer_thickness,
     ) = soil_model.parameters
 
-    unsaturated_store_depth!(soil_model)
-    @. water_table_depth =
-        max(0.0, soil_thickness - saturated_water_depth / (theta_s - theta_r))
-    @. drainable_water_depth =
-        (soil_thickness - water_table_depth) *
-        lower_bound_drainable_porosity(theta_s, theta_fc)
-    @. unsaturated_store_capacity =
-        soil_water_capacity - saturated_water_depth - unsaturated_store_depth
-    @. unsaturated_layer_thickness = set_layerthickness(
-        water_table_depth,
-        cumulative_layer_depth,
-        actual_layer_thickness,
-    )
-    @. n_unsatlayers = number_of_active_layers(unsaturated_layer_thickness)
-    @. total_soil_water_storage = saturated_water_depth + unsaturated_store_depth
+    layers = soil_model.variables.unsaturated_layer_depth
+    counts = soil_model.parameters.number_of_layers
+    @inbounds for i in eachindex(water_table_depth)
+        depth = sum(@view layers[i][1:counts[i]])
+        unsaturated_store_depth[i] = depth
+        z = max(0.0, soil_thickness[i] - saturated_water_depth[i] / (theta_s[i] - theta_r[i]))
+        water_table_depth[i] = z
+        drainable_water_depth[i] =
+            (soil_thickness[i] - z) * lower_bound_drainable_porosity(theta_s[i], theta_fc[i])
+        unsaturated_store_capacity[i] = soil_water_capacity[i] - saturated_water_depth[i] - depth
+        profile = set_layerthickness(z, cumulative_layer_depth[i], actual_layer_thickness[i])
+        unsaturated_layer_thickness[i] = profile
+        n_unsatlayers[i] = number_of_active_layers(profile)
+        total_soil_water_storage[i] = saturated_water_depth[i] + depth
+    end
     return nothing
 end
 
