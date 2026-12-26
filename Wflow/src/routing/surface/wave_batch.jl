@@ -55,8 +55,7 @@ function chain_slots(network::NetworkLand, groups)
     return slots, capacity
 end
 
-function wave_batch_plan(network)
-    path = get(ENV, "WFLOW_WAVE_LIB", "")
+function wave_batch_plan(network, path = get(ENV, "WFLOW_WAVE_LIB", ""))
     isempty(path) && return nothing
     isabspath(path) || error("WFLOW_WAVE_LIB must be an absolute path")
     supported = Libdl.dlopen(path) do handle
