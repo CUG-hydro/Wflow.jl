@@ -1692,3 +1692,14 @@ end
         end
     end
 end
+
+@testitem "unit: subsurface Newton two-cycle parity" begin
+    # Odd and even entry iterations can land on different adjacent Float64s.
+    # Values below are the original solver's results after its 3001 updates.
+    @test Wflow.kw_ssf_newton_raphson(
+        0.001110988415818749, 770719.44713963, 7.577450539020544e-10, 86400.0, 800.0,
+    ) == 0.0005840088012229641
+    @test Wflow.kw_ssf_newton_raphson(
+        0.0010164025232027912, 1.0192162050686484e6, 5.719910792842676e-10, 86400.0, 800.0,
+    ) == 0.0005829825411474639
+end

@@ -60,6 +60,7 @@ function kw_ssf_newton_raphson(q, constant_term, celerity, dt, dx)
     dt_dx = dt / dx
     celerity_inv = inv(celerity)
     df = dt_dx + celerity_inv
+    older = NaN
     while true
         f = dt_dx * q + celerity_inv * q - constant_term
         previous = q
@@ -72,6 +73,11 @@ function kw_ssf_newton_raphson(q, constant_term, celerity, dt, dx)
         if q == previous || abs(f) <= epsilon || count >= max_iters
             break
         end
+        if q == older
+            # A two-cycle repeats both residuals until the iteration limit.
+            return iseven(max_iters - count) ? q : previous
+        end
+        older = previous
         count += 1
     end
     return q
@@ -115,7 +121,7 @@ function kinematic_wave_ssf(
         soil::SbmSoilModel,
         i,
     )
-    if q_in + q_prev ≈ 0.0 && q_net_bnds <= 0.0
+    if iszero(q_in + q_prev) && q_net_bnds <= 0.0
         return 0.0, d, 0.0, 0.0
     else
         # initial estimate
@@ -123,14 +129,14 @@ function kinematic_wave_ssf(
         # newton-raphson
         celerity = ssf_celerity(zi_prev, slope, sy, kh_profile, i)
         constant_term = (dt / dx) * (q_in + q_net_bnds) + q_prev / celerity
-        q = kw_ssf_newton_raphson(q, constant_term, celerity, dt, dx)
+        q = @inline kw_ssf_newton_raphson(q, constant_term, celerity, dt, dx)
 
         # constrain maximum lateral subsurface flow rate q
         q = min(q, (q_max * dw))
         # estimate water table depth zi, exfiltration rate and constrain zi and
         # lower boundary q
         net_flux = (q_in + q_net_bnds - q) / (dw * dx)
-        dh, exfilt = water_table_change(soil, net_flux, sy, i, dt)
+        dh, exfilt = @inline water_table_change(soil, net_flux, sy, i, dt)
         water_table_depth = zi_prev - dh
         if water_table_depth > d
             q_excess = (dw * dx) * sy * (water_table_depth - d) / dt
@@ -139,15 +145,18 @@ function kinematic_wave_ssf(
         water_table_depth = clamp(water_table_depth, 0.0, d)
         # constrain water table depth change to 0.1 m per (sub) timestep based on first `zi`
         # computation
-        its = ssf_substeps(abs(water_table_depth - zi_prev))
+        change = abs(water_table_depth - zi_prev)
+        its = change <= 0.1 ? 1 : ssf_substeps(change)
         if its > 1
             dt_s = dt / its
             q_sum = 0.0
             exfilt_sum = 0.0
             net_flux_sum = 0.0
             zi_start = zi_prev
-            for _ in 1:its
-                celerity = ssf_celerity(zi_prev, slope, sy, kh_profile, i)
+            for substep in 1:its
+                if substep != 1
+                    celerity = ssf_celerity(zi_prev, slope, sy, kh_profile, i)
+                end
                 constant_term =
                     (dt_s / dx) * q_in + q_prev / celerity + q_net_bnds * (dt_s / dx)
                 q = kw_ssf_newton_raphson(q_prev, constant_term, celerity, dt_s, dx)
@@ -175,7 +184,7 @@ function kinematic_wave_ssf(
             net_flux = net_flux_sum / its
             dh = zi_start - water_table_depth
         else
-            update_ustorelayerdepth!(soil, zi_prev, water_table_depth, i)
+            @inline update_ustorelayerdepth!(soil, zi_prev, water_table_depth, i)
         end
         return q, water_table_depth, exfilt, net_flux
     end
