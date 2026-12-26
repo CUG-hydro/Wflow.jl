@@ -1,20 +1,25 @@
-# Group independent cells within a single substep. The next substep still uses
-# the completed discharge field to determine the adaptive timestep.
+# Fill nearby cells into batches. Admit a row only after the last batch
+# containing an upstream dependency. Independent rows can fill earlier gaps.
 function wave_batches(network::NetworkLand)
+    rows = land_routing_rows(network)
     (; order, upstream_nodes) = network
     levels = zeros(Int, length(order))
     groups = Vector{Int}[]
-    for (row, node) in enumerate(order)
-        level = 1
+    first_open = 1
+    for row in rows
+        batch = first_open
         for source in upstream_nodes[row]
-            levels[source] > 0 || error("Expected topologically ordered flow network")
-            level = max(level, levels[source] + 1)
+            batch = max(batch, levels[source] + 1)
         end
-        levels[node] = level
-        if level > length(groups)
-            push!(groups, Int[])
+        while batch <= length(groups) && length(groups[batch]) == 32
+            batch += 1
         end
-        push!(groups[level], row)
+        batch > length(groups) && push!(groups, Int[])
+        push!(groups[batch], row)
+        levels[order[row]] = batch
+        while first_open <= length(groups) && length(groups[first_open]) == 32
+            first_open += 1
+        end
     end
     return groups
 end

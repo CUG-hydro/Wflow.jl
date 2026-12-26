@@ -22,3 +22,30 @@
     @test sort(slots[1:33]) == collect(1:33)
     @test slots[end] == 0
 end
+
+@testitem "unit: storage-local routing respects upstream dependencies" begin
+    # Two branches run against storage order. The shared outlet depends on both.
+    network = Wflow.NetworkLand(;
+        order = [6, 5, 3, 2, 4, 1],
+        upstream_nodes = [Int[], [6], Int[], [3], [5, 2], [4]],
+    )
+    rows = Wflow.land_routing_rows(network)
+    @test network.order[rows] == [3, 2, 6, 5, 4, 1]
+    @test network.upstream_nodes[5] == [5, 2]
+    @test_throws ErrorException Wflow.land_routing_rows(
+        Wflow.NetworkLand(; order = [1, 2], upstream_nodes = [[2], Int[]]),
+    )
+
+    # A long chain and independent headwaters exercise backfilling across batches.
+    sources = [i <= 40 && i > 1 ? [i - 1] : Int[] for i in 1:108]
+    push!(sources, [40, 50, 108])
+    network = Wflow.NetworkLand(; order = collect(1:109), upstream_nodes = sources)
+    groups = Wflow.wave_batches(network)
+    @test sort(reduce(vcat, groups)) == collect(1:109)
+    @test all(group -> 1 <= length(group) <= 32, groups)
+    batch = zeros(Int, length(sources))
+    for (index, group) in enumerate(groups)
+        batch[group] .= index
+    end
+    @test all(batch[u] < batch[v] for v in eachindex(sources) for u in sources[v])
+end

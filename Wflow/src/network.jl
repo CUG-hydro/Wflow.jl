@@ -112,6 +112,23 @@ end
     upstream_nodes::UpstreamNodes = UpstreamNodes()
 end
 
+# Schedule a cell as soon as the largest storage index in its upstream
+# catchment is reached. A stable sort preserves topological order for ties.
+# Keep the original row numbers so each incoming sum retains its exact order.
+function land_routing_rows(network::NetworkLand)
+    (; order, upstream_nodes) = network
+    priority = zeros(Int, length(order))
+    for (row, node) in enumerate(order)
+        key = node
+        for source in upstream_nodes[row]
+            priority[source] > 0 || error("Expected a topological order")
+            key = max(key, priority[source])
+        end
+        priority[node] = key
+    end
+    return sortperm(priority[order])
+end
+
 """
 Initialize `NetworkLand` fields related to catchment (active indices model domain) and land
 drainage network.
