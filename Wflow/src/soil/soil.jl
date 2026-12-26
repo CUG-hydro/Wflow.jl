@@ -713,10 +713,10 @@ end
 soil_temperature!(::SbmSoilModel, ::NoSnowModel, ::Vector{Float64}) = nothing
 
 "Update total available water in the unsaturated zone of the SBM soil model for a single timestep"
-function unsaturated_store_depth!(soil_model::SbmSoilModel)
+function unsaturated_store_depth!(soil_model::SbmSoilModel, cells = 1:soil_model.n)
     v = soil_model.variables
     p = soil_model.parameters
-    for i in eachindex(v.unsaturated_layer_depth)
+    for i in cells
         v.unsaturated_store_depth[i] =
             sum(@view v.unsaturated_layer_depth[i][1:p.number_of_layers[i]])
     end
@@ -780,13 +780,12 @@ function update_available_for_infiltration!(
 end
 
 "Corrects the infiltration fluxes in the SBM soil model for a single timestep, for the case when water from overland flow is infiltrated"
-function update_infiltration_fluxes!(soil_model::SbmSoilModel)
+function update_infiltration_fluxes!(soil_model::SbmSoilModel, cells = 1:soil_model.n)
     (; infilt_surfacewater, actual_infiltration, infiltration_excess, saturation_excess_water) = soil_model.variables
     (; water_flux_surface, potential_infiltration, potential_infiltration_surfacewater) =
         soil_model.boundary_conditions
 
-    n = length(actual_infiltration)
-    return threaded_foreach(1:n; basesize = 1000) do i
+    return threaded_foreach(cells; basesize = 1000) do i
         infilt_surfacewater[i],
             actual_infiltration[i],
             infiltration_excess[i],
@@ -937,13 +936,12 @@ evaporation from the unsaturated and saturated store `soil_evaporation` of the S
 single timestep. Also unsaturated storage `unsaturated_layer_depth` and the saturated store
 `saturated_water_depth` are updated.
 """
-function soil_evaporation!(soil_model::SbmSoilModel, dt::Float64)
+function soil_evaporation!(soil_model::SbmSoilModel, dt::Float64, cells = 1:soil_model.n)
     (; potential_soilevaporation) = soil_model.boundary_conditions
     v = soil_model.variables
     p = soil_model.parameters
 
-    n = length(potential_soilevaporation)
-    threaded_foreach(1:n; basesize = 1000) do i
+    threaded_foreach(cells; basesize = 1000) do i
         potsoilevap = potential_soilevaporation[i]
         # First calculate the evaporation of unsaturated storage into the
         # atmosphere from the upper layer.
@@ -988,15 +986,14 @@ Update total `transpiration`, transpiration from the unsaturated store `actual_e
 saturated store `actual_evaporation_saturated_zone` of the SBM soil model for a single timestep. Also unsaturated
 storage `unsaturated_layer_depth` and the saturated store `saturated_water_depth` are updated.
 """
-function transpiration!(soil_model::SbmSoilModel, dt::Float64)
+function transpiration!(soil_model::SbmSoilModel, dt::Float64, cells = 1:soil_model.n)
     (; potential_transpiration) = soil_model.boundary_conditions
     v = soil_model.variables
     p = soil_model.parameters
 
     rooting_depth = get_rootingdepth(soil_model)
-    n = length(rooting_depth)
 
-    threaded_foreach(1:n; basesize = 250) do i
+    threaded_foreach(cells; basesize = 250) do i
         v.h3[i] = feddes_h3(p.h3_high[i], p.h3_low[i], potential_transpiration[i])
 
         # Evaporation can leave tiny negative stores. Preserve the normal uptake
@@ -1124,12 +1121,11 @@ storage per unsaturated soil layer is transferred to the layer above (or surface
 bottom to the top unsaturated soil layer. The resulting excess water `ustoredepth_excess` is
 subtracted from the infiltration rate `infiltration`.
 """
-function actual_infiltration!(soil_model::SbmSoilModel, dt::Float64)
+function actual_infiltration!(soil_model::SbmSoilModel, dt::Float64, cells = 1:soil_model.n)
     v = soil_model.variables
     p = soil_model.parameters
 
-    n = length(v.actual_infiltration)
-    threaded_foreach(1:n; basesize = 1000) do i
+    threaded_foreach(cells; basesize = 1000) do i
         # check soil moisture balance per layer
         unsaturated_layer_depth = v.unsaturated_layer_depth[i]
         ustoredepth_excess = 0.0
@@ -1164,13 +1160,12 @@ end
 Update the actual infiltration rate for soil `actual_infiltration_soil` and paved area `actual_infiltration_compacted_soil`
 of the SBM soil model for a single timestep.
 """
-function actual_infiltration_soil_path!(soil_model::SbmSoilModel)
+function actual_infiltration_soil_path!(soil_model::SbmSoilModel, cells = 1:soil_model.n)
     v = soil_model.variables
     p = soil_model.parameters
     (; water_flux_surface) = soil_model.boundary_conditions
 
-    n = length(water_flux_surface)
-    threaded_foreach(1:n; basesize = 1000) do i
+    threaded_foreach(cells; basesize = 1000) do i
         v.actual_infiltration_soil[i], v.actual_infiltration_compacted_soil[i] =
             actual_infiltration_soil_path(
             water_flux_surface[i],
@@ -1189,13 +1184,12 @@ end
 
 Update the capillary flux `actual_capillary_flux` of the SBM soil model for a single timestep.
 """
-function capillary_flux!(soil_model::SbmSoilModel, dt::Float64)
+function capillary_flux!(soil_model::SbmSoilModel, dt::Float64, cells = 1:soil_model.n)
     v = soil_model.variables
     p = soil_model.parameters
     rooting_depth = get_rootingdepth(soil_model)
 
-    n = length(rooting_depth)
-    threaded_foreach(1:n; basesize = 1000) do i
+    threaded_foreach(cells; basesize = 1000) do i
         layers = v.n_unsatlayers[i]
         water_table = v.water_table_depth[i]
         # Eliminate zero supply or demand before evaluating conductivity at the water table.
@@ -1251,12 +1245,11 @@ end
 
 Update the actual leakage rate `actual_leakage` of the SBM soil model for a single timestep.
 """
-function leakage!(soil_model::SbmSoilModel, dt::Float64)
+function leakage!(soil_model::SbmSoilModel, dt::Float64, cells = 1:soil_model.n)
     v = soil_model.variables
     p = soil_model.parameters
 
-    n = length(v.actual_leakage)
-    threaded_foreach(1:n; basesize = 1000) do i
+    threaded_foreach(cells; basesize = 1000) do i
         deepksat = hydraulic_conductivity_at_depth(
             p.kv_profile,
             p.vertical_hydraulic_conductivity_factor,
@@ -1312,44 +1305,43 @@ function update_soil_water_flow!(
     else
         unsaturated_zone_flow!(soil_model, dt)
     end
-    # soil evaporation and transpiration
-    soil_evaporation!(soil_model, dt)
-    transpiration!(soil_model, dt)
-    # actual infiltration and excess water
-    actual_infiltration!(soil_model, dt)
-
-    # Correct fluxes in case of reinfiltration, and only compute excess water if reinfiltration
-    # is not enabled
-    if config.model.land_surface_water_reinfiltration__flag
-        update_infiltration_fluxes!(soil_model)
-    else
-        @. v.saturation_excess_water =
-            (water_flux_surface - v.actual_infiltration) - v.infiltration_excess
+    # Process independent columns together while their soil profiles are hot.
+    block = Threads.nthreads() == 1 ? 512 : max(soil_model.n, 1)
+    for first_cell in 1:block:soil_model.n
+        cells = first_cell:min(first_cell + block - 1, soil_model.n)
+        soil_evaporation!(soil_model, dt, cells)
+        transpiration!(soil_model, dt, cells)
+        actual_infiltration!(soil_model, dt, cells)
+        if config.model.land_surface_water_reinfiltration__flag
+            update_infiltration_fluxes!(soil_model, cells)
+        else
+            for i in cells
+                v.saturation_excess_water[i] =
+                    (water_flux_surface[i] - v.actual_infiltration[i]) - v.infiltration_excess[i]
+            end
+        end
+        actual_infiltration_soil_path!(soil_model, cells)
+        unsaturated_store_depth!(soil_model, cells)
+        for i in cells
+            v.excess_water_soil[i] = max(
+                water_flux_surface[i] * (1.0 - p.compacted_soil_area_fraction[i]) -
+                    v.actual_infiltration_soil[i], 0.0,
+            )
+            v.excess_water_compacted_soil[i] = max(
+                water_flux_surface[i] * p.compacted_soil_area_fraction[i] -
+                    v.actual_infiltration_compacted_soil[i], 0.0,
+            )
+            v.unsaturated_store_capacity[i] =
+                p.soil_water_capacity[i] - v.saturated_water_depth[i] - v.unsaturated_store_depth[i]
+        end
+        capillary_flux!(soil_model, dt, cells)
+        leakage!(soil_model, dt, cells)
+        for i in cells
+            v.recharge[i] =
+                v.transfer[i] - v.actual_capillary_flux[i] - v.actual_leakage[i] -
+                v.actual_evaporation_saturated_zone[i] - v.soil_evaporation_saturated_zone[i]
+        end
     end
-
-    actual_infiltration_soil_path!(soil_model)
-    @. v.excess_water_soil = max(
-        water_flux_surface * (1.0 - p.compacted_soil_area_fraction) -
-            v.actual_infiltration_soil,
-        0.0,
-    )
-    @. v.excess_water_compacted_soil = max(
-        water_flux_surface * p.compacted_soil_area_fraction -
-            v.actual_infiltration_compacted_soil,
-        0.0,
-    )
-    # recompute the unsaturated store and unsaturated_store_capacity (for capillary flux)
-    unsaturated_store_depth!(soil_model)
-    @. v.unsaturated_store_capacity =
-        p.soil_water_capacity - v.saturated_water_depth - v.unsaturated_store_depth
-    # capillary flux and leakage
-    capillary_flux!(soil_model, dt)
-    leakage!(soil_model, dt)
-    # recharge rate to the saturated store
-    @. v.recharge = (
-        v.transfer - v.actual_capillary_flux - v.actual_leakage -
-            v.actual_evaporation_saturated_zone - v.soil_evaporation_saturated_zone
-    )
     # total actual evapotranspiration
     v.actual_evapotranspiration .=
         v.soil_evaporation .+ v.transpiration .+
