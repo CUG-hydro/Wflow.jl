@@ -21,14 +21,20 @@ function measure_routing(events, site, multiplier, reference)
     ])
     ssf = timed_source(file, "update_subsurface_flow_model!", [])
     ssf = replace(ssf, "        kinwave_subsurface_update!(" => "        timed_kinwave_subsurface_update!(bench_ns,")
-    Base.include_string(Wflow, join((chain, slope, sweep, ssf), "\n"))
+    event_ssf = timed_source(file, "update_event_subsurface!", [
+        (0, "    for j in eachindex(order, rows)"),
+        (4, "    return nothing"),
+    ])
+    event_ssf = replace(event_ssf, "return update_subsurface_flow_model!(" =>
+        "return timed_update_subsurface_flow_model!(bench_ns,")
+    Base.include_string(Wflow, join((chain, slope, sweep, ssf, event_ssf), "\n"))
     return Base.invokelatest(report_routing, events, site, multiplier, reference)
 end
 
 function report_routing(events, site, multiplier, reference)
     counts = zeros(UInt64, 5)
     slope = (args...) -> Wflow.timed_update_overland_flow_model!(counts, args...)
-    ssf = (args...) -> Wflow.timed_update_subsurface_flow_model!(counts, args...)
+    ssf = (args...) -> Wflow.timed_update_event_subsurface!(counts, args...)
     run() = measure_events(
         events, site, multiplier, reference, Wflow.update_land_hydrology_model!, ssf, slope,
     )

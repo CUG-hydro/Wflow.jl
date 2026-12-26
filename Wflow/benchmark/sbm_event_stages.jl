@@ -7,7 +7,7 @@ include("sbm_routing_timings.jl")
 
 function stage_event!(
         times, flows, event, site, multiplier, land_step = Wflow.update_land_hydrology_model!,
-        ssf_step = Wflow.update_subsurface_flow_model!,
+        ssf_step = Wflow.update_event_subsurface!,
         slope_step = Wflow.update_overland_flow_model!,
     )
     (; model, inputs, targets, cache) = event
@@ -38,10 +38,14 @@ function stage_event!(
             Wflow.update_river_storage_stage!(boundary_conditions.river, river_flow)
             boundary_conditions.recharge.variables.rate .= soil.variables.recharge
             Wflow.kh_layered_profile!(soil, subsurface_flow, soil.parameters.kv_profile)
-            ssf_step(subsurface_flow, soil, domain, clock.dt)
+            ssf_step(
+                subsurface_flow, soil, domain, clock.dt,
+                step == length(inputs) || config.model.water_mass_balance__flag,
+            )
         end
         times[5] += @elapsed Wflow.update_soil_water_storage!(
             soil, (; runoff, demand, subsurface_flow), clock.dt, step == length(inputs),
+            config.model.water_mass_balance__flag,
         )
         times[6] += @elapsed begin
             Wflow.update_lateral_inflow!(
@@ -70,7 +74,7 @@ end
 
 function measure_events(
         events, site, multiplier, reference, land_step = Wflow.update_land_hydrology_model!,
-        ssf_step = Wflow.update_subsurface_flow_model!,
+        ssf_step = Wflow.update_event_subsurface!,
         slope_step = Wflow.update_overland_flow_model!,
     )
     times = zeros(8)

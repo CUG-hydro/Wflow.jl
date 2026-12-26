@@ -81,3 +81,43 @@ end
         end
     end
 end
+
+@testitem "Fixed-step discharge replay restores subsurface diagnostics" begin
+    for (balance, step) in ((false, 86400.0), (true, 86400.0), (false, 43200.0))
+        mktempdir() do dir
+            config = Wflow.Config(joinpath(@__DIR__, "sbm_config.toml"))
+            config.dir_output = dir
+            config.model.kinematic_wave__adaptive_time_step_flag = false
+            config.model.land_kinematic_wave__time_step = 7200.0
+            config.model.river_kinematic_wave__time_step = 3600.0
+            config.model.subsurface_kinematic_wave__time_step = step
+            config.model.water_mass_balance__flag = balance
+            model = Wflow.Model(config)
+            try
+                Wflow.run_timestep!(model; write_model_output = false)
+                event = Wflow.SbmEvent(model, 3)
+                reference = zeros(3, 3)
+                sites = [1, 3, 5]
+                for i in 1:3
+                    Wflow.run_timestep!(model; write_model_output = false)
+                    reference[i, :] .= model.routing.river_flow.variables.q_average[sites]
+                end
+                ssf = model.routing.subsurface_flow
+                diagnostic = deepcopy(ssf.variables)
+                recharge = deepcopy(ssf.boundary_conditions.recharge.variables)
+                @test isequal(Wflow.run_event!(similar(reference), event, sites), reference)
+                for (before, after) in (
+                        (diagnostic, ssf.variables),
+                        (recharge, ssf.boundary_conditions.recharge.variables),
+                    )
+                    @test all(
+                        field -> isequal(getfield(before, field), getfield(after, field)),
+                        fieldnames(typeof(before)),
+                    )
+                end
+            finally
+                Wflow.close_files(model)
+            end
+        end
+    end
+end

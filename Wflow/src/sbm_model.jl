@@ -85,9 +85,15 @@ function update_model!(
 
     # update lateral subsurface flow domain (kinematic wave)
     kh_layered_profile!(land.soil, routing.subsurface_flow, kv_profile)
-    update_subsurface_flow_model!(routing.subsurface_flow, land.soil, domain, clock.dt)
+    update_event_subsurface!(
+        subsurface_flow, soil, domain, clock.dt,
+        diagnostics || config.model.water_mass_balance__flag || do_water_demand(config),
+    )
     # update SBM soil model (runoff, unsaturated_layer_depth and saturated_water_depth)
-    update_soil_water_storage!(soil, (; runoff, demand, subsurface_flow), clock.dt, diagnostics)
+    update_soil_water_storage!(
+        soil, (; runoff, demand, subsurface_flow), clock.dt, diagnostics,
+        config.model.water_mass_balance__flag,
+    )
 
     surface_routing!(model)
     diagnostics && update_total_water_storage!(model)

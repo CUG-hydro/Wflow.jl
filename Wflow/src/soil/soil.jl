@@ -1443,12 +1443,27 @@ function update_soil_water_storage!(
         external_models::NamedTuple,
         dt::Float64,
         diagnostics::Bool = true,
+        mass_balance::Bool = true,
     )
     (; runoff, demand, subsurface_flow) = external_models
     (; runoff_land, actual_open_water_evaporation_land) = runoff.variables
     p = soil_model.parameters
     v = soil_model.variables
     exfiltration_saturated_water = subsurface_flow.variables.exfiltwater_average
+
+    if !diagnostics && !mass_balance
+        # On discharge-only event steps the next soil update reconstructs
+        # unsaturated storage, capacity and drainable depth from the states.
+        @. v.saturated_water_depth =
+            (p.soil_thickness - v.water_table_depth) * (p.theta_s - p.theta_r)
+        @. v.runoff = max(
+            0.0, exfiltration_saturated_water + v.saturation_excess_water +
+                runoff_land + v.infiltration_excess,
+        )
+        update_runoff!(demand.paddy, v.runoff, dt)
+        @. v.net_runoff = v.runoff - actual_open_water_evaporation_land
+        return nothing
+    end
 
     rooting_depth = get_rootingdepth(soil_model)
 
