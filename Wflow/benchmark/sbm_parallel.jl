@@ -2,6 +2,7 @@
 using Wflow
 using Dates: DateTime
 using Statistics: median
+import SHA
 
 function window_model(dir, first_day)
     config = Wflow.Config(joinpath(@__DIR__, "..", "test", "sbm_config.toml"))
@@ -38,6 +39,15 @@ function benchmark_replay(events, multiplier, repetitions)
     @assert all(values -> all(isfinite, values), expected)
     outputs = similar.(expected)
     states = [[copy(target) for (target, _) in event.arrays] for event in events]
+    # Keep fingerprints outside the timer for comparisons across revisions.
+    digest = SHA.SHA2_256_CTX()
+    for values in expected
+        SHA.update!(digest, reinterpret(UInt8, vec(values)))
+    end
+    for arrays in states, values in arrays
+        SHA.update!(digest, reinterpret(UInt8, vec(values)))
+    end
+    println("discharge_and_state_sha256=", bytes2hex(SHA.digest!(digest)))
     Wflow.run_events!(outputs, events, sites, multiplier)
     @assert isequal(outputs, expected)
     for (event, reference) in zip(events, states)

@@ -324,3 +324,13 @@ The historical script compares Wflow 1.0.4 and Combined9. Both use the same
 preloaded forcing, checkpoint reset and parameter assignment. The current
 branch uses Wflow 1.1 hydrology. Cross-version times compare computational
 cost, not numerical equivalence. Report thread counts with speedups.
+
+The parallel benchmark also prints a SHA-256 digest covering the 54 daily
+discharges and the dense arrays saved at the end of each window. For a
+revision comparison, run the same benchmark script with each checkout's
+`--project` and native libraries. Keep Julia, forcing, the parameter file
+and the order of state arrays identical. Only compare digests for revisions
+with the same array layout. Use `sbm_event_stages.jl` to inspect the cost of
+soil and routing separately. Discharge-only replay computes the infiltration
+split, moisture diagnostics and total storage on the last step of each
+window. Ordinary time stepping still computes them on every step.
