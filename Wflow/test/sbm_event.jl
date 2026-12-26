@@ -24,6 +24,7 @@
                 :relative_volumetric_water_content_root_zone,
             )
             reference = map(field -> copy(getproperty(model.land.soil.variables, field)), diagnostics)
+            canopy = map(copy, Wflow.canopy_snow_outputs(model.land))
             flows = similar(expected)
             @test_throws DimensionMismatch Wflow.run_event!(flows, event, sites, [1.0])
             @test_throws ArgumentError Wflow.run_event!(flows, event, sites, -0.5)
@@ -34,7 +35,11 @@
             for (field, values) in zip(diagnostics, reference)
                 @test isequal(getproperty(model.land.soil.variables, field), values)
             end
+            @test isequal(canopy, Wflow.canopy_snow_outputs(model.land))
             @test ssf.parameters.kh_profile.kh_0 == initial_kh
+            # The second step must still check dynamic forcing on replay.
+            event.inputs[2][1][1] += 1.0
+            @test_throws ArgumentError Wflow.run_event!(flows, event, sites)
             Wflow.reset_event!(event)
             @test model.clock.time == initial
         finally

@@ -129,7 +129,13 @@ function update_land_hydrology_model!(
         atmospheric_forcing,
     ) = land_hydrology_model
 
-    update_canopy_snow!(land_hydrology_model, domain, config, dt, cache, time)
+    if cache isa EventCanopyCache
+        replay_canopy_snow!(
+            land_hydrology_model, domain, config, dt, cache.cache, time, diagnostics,
+        )
+    else
+        update_canopy_snow!(land_hydrology_model, domain, config, dt, cache, time)
+    end
 
     update_glacier_model!(glacier, atmospheric_forcing, dt)
 

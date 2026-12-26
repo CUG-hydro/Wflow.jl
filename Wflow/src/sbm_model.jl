@@ -60,7 +60,7 @@ end
 "update the `sbm` model type for a single timestep"
 function update_model!(
         model::AbstractModel{<:SbmModel},
-        cache::Union{Nothing, CanopySnowCache} = nothing,
+        cache::Union{Nothing, CanopySnowCache, EventCanopyCache} = nothing,
         diagnostics::Bool = true,
     )
     (; routing, land, domain, clock, config) = model

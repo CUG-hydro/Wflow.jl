@@ -87,9 +87,31 @@ end
 
 (cache::CanopySnowCache)(model::AbstractModel{<:SbmModel}) = update_model!(model, cache)
 
-function update_canopy_snow!(land, domain, config, dt, cache::CanopySnowCache, time)
+# Static parameters stay fixed throughout a replay. Validate them once at
+# the event boundary and still check every incoming state and forcing.
+struct EventCanopyCache{C}
+    cache::C
+end
+
+event_canopy_cache(model, ::Nothing) = nothing
+
+function event_canopy_cache(model, cache::CanopySnowCache)
+    check_canopy_parameters(model.land, model.domain, model.config, model.clock.dt, cache)
+    return EventCanopyCache(cache)
+end
+
+function check_canopy_parameters(land, domain, config, dt, cache)
     isequal(cache.parameters, canopy_snow_parameters(land, domain, config, dt)) ||
         throw(ArgumentError("domain or canopy/snow parameters changed; rebuild cache"))
+    return nothing
+end
+
+function update_canopy_snow!(land, domain, config, dt, cache::CanopySnowCache, time)
+    check_canopy_parameters(land, domain, config, dt, cache)
+    return replay_canopy_snow!(land, domain, config, dt, cache, time, true)
+end
+
+function replay_canopy_snow!(land, domain, config, dt, cache, time, diagnostics)
     inputs = canopy_snow_inputs(land)
     outputs = canopy_snow_outputs(land)
     step = get(cache.steps, time, nothing)
@@ -100,7 +122,15 @@ function update_canopy_snow!(land, domain, config, dt, cache::CanopySnowCache, t
     else
         isequal(step[1], inputs) ||
             throw(ArgumentError("forcing or incoming canopy/snow state changed at $time"))
-        foreach(copyto!, outputs, step[2])
+        if diagnostics || config.model.water_mass_balance__flag
+            foreach(copyto!, outputs, step[2])
+        else
+            # Gap fraction, potential evaporation, interception, canopy storage,
+            # solid and liquid snow storage, and runoff drive subsequent updates.
+            for i in (1, 3, 5, 7, 8, 9, 12)
+                copyto!(outputs[i], step[2][i])
+            end
+        end
     end
     return nothing
 end

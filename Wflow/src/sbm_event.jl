@@ -102,7 +102,8 @@ restores the same initial states. Scale horizontal conductivity and the
 associated flow limit by a positive scalar or one multiplier per land cell.
 Incoming discharge is held fixed as part of the event checkpoint.
 The infiltration split, layer and root-zone moisture diagnostics and total storage are computed
-at the end of the window. Use ordinary time stepping for daily diagnostic output.
+at the end of the window. Cached canopy and snow diagnostics are also fully
+restored at the final step. Use ordinary time stepping for daily diagnostic output.
 """
 function run_event!(
         flows::AbstractMatrix{Float64}, event::SbmEvent, river_indices::AbstractVector{Int},
@@ -119,6 +120,7 @@ function run_event!(
     all(x -> isfinite(x) && x > 0, multiplier) ||
         throw(ArgumentError("conductivity multipliers must be finite and positive"))
     reset_event!(event)
+    cache = event_canopy_cache(model, cache)
     ratio .*= multiplier
     ssf.parameters.kh_profile.kh_0 .*= multiplier
     ssf.variables.q_max .*= multiplier
