@@ -9,6 +9,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+- Add single-thread SBM event replay for selected river gauges with full-grid
+  snow transport and reservoir dependencies. Fuse soil column updates and
+  advance narrow sections of the river network across fixed routing substeps.
+
 - Add serial SBM calibration windows with cached meteorology, state restoration and spatial horizontal conductivity multipliers.
 
 - Add optional single-threaded SIMD river routing and fixed-substep fusion for

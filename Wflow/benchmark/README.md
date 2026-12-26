@@ -376,3 +376,90 @@ the serial event kernel also defers groundwater diagnostics until the final
 step. Enabling water balance, additional boundaries or adaptive subsurface
 stepping retains the full subsurface update. Ordinary time stepping still
 computes all diagnostics on every step.
+
+## Single-thread gauge calibration
+
+Use the same native libraries, forcing and V9 map as in the 54-day comparison.
+The gauge script runs entirely on one Julia thread. It alternates full-domain
+and gauge-only replay, reports six timings per mode and verifies the daily
+series for four conductivity maps. It compares the retained soil, overland,
+subsurface and river state vectors plus reservoir storage after each window.
+The fingerprint always covers the **full** run. Use the same map to compare it
+to the fingerprint from the previous revision.
+
+```sh
+OPENBLAS_NUM_THREADS=1 julia --startup-file=no --project=Wflow -t1 Wflow/benchmark/sbm_gauges.jl "$V9/land_ratio.txt"
+```
+
+Append `100` after the map path to time 100 different multipliers over all
+three windows. Their amplitudes increase from 0.804 to 1.2 times the supplied
+map. The last candidate is checked against full replay outside the timer.
+
+On Moselle the full grid has 50,063 land cells and 5,809 river reaches.
+For GRDC 9116084 the upstream selection retains 17,224 cells and 1,917
+reaches. It keeps the reservoir system and its downstream release cells,
+including tributaries to those cells. A gauge close to the basin outlet may
+need almost the full model. Report the two times separately. Only the full
+run computes a complete grid of end states.
+
+Prepare a selection once per event, then pass each new candidate as an
+ordinary full-grid multiplier. Station indices refer to the original network.
+Duplicate stations and overlapping upstream areas are supported.
+
+```julia
+source = Wflow.SbmEvent(model, 18; reuse_canopy = true)
+sites = [2778]  # Moselle GRDC 9116084 in this grid
+gauge = Wflow.prepare_gauge_event!(source, sites)
+flows = zeros(18, length(sites))
+Wflow.run_gauge_event!(flows, gauge, multiplier)
+# After accepting parameters, recompute all cells when a full state is required.
+Wflow.run_event!(flows, source, sites, multiplier)
+```
+
+Preparation also works with an empty canopy cache. Snow redistribution is
+computed on the original domain before copying the necessary trajectories.
+The separate setup timer uses an already primed canopy cache. The reported
+replay times include checkpoint reset, multiplier selection, model steps and
+gauge extraction. They exclude preparation, compilation, disk I/O, neural
+network training and state refresh. Keep the source model responsible for
+closing its files. Rebuild both windows after changing forcing, the initial
+trajectory or other fixed inputs. For adaptive stepping, mass balance,
+extra groundwater boundaries or unsupported routing, run the full event.
+
+For the land profiler, the event_surface and event_soil_columns columns
+report the fused operations. Per-process timings apply to ordinary steps,
+including each window's last day, when full diagnostics are restored.
+The optional wave_front symbol in the wave library advances narrow river
+sections along space-time diagonals. An unavailable symbol or an unsuccessful
+solve uses the existing per-level routing code.
+
+### Example single-thread measurements
+
+Julia 1.11.7, Intel Xeon Platinum 8573C, Linux, AVX-512 libraries as above,
+three independent 18-day windows, daily forcing, V9 land ratio file. The
+historical process and current process took turns after warm-up. Each
+historical round was bracketed by a full and a gauge run on each side.
+Times are seconds per 54-day candidate excluding compilation.
+
+| Implementation | Sample times (s) | Median (s) |
+| --- | --- | ---: |
+| Wflow 1.0.4, full | 22.788, 23.564, 26.570 | 23.564 |
+| Combined9, full | 3.108, 2.620, 3.085 | 3.085 |
+| Updated SBM, full | 1.990, 2.488, 2.079, 2.416, 2.184, 2.010 | 2.131 |
+| Updated SBM, gauge 9116084 | 0.749, 0.663, 0.675, 0.720, 0.675, 0.757 | 0.698 |
+
+A separate six-repeat run of the gauge benchmark gave 1.740 s full and
+0.574 s selected. The additional projection of all three windows took
+1.025 s with a warm canopy cache. Timing varies with host load. The
+historical version has different hydrology. Verify numerical equivalence
+within the current version. The full-domain discharge and state fingerprint
+matched revision `c12f827` for this configuration and map.
+
+```text
+9468984c94ede733e1a4d33f5cce61f6a3671148372b8e5c280f7395e3c4b294
+```
+
+The 100-map single-thread sweep took 64.456 s, including rescaling the
+map and extracting the hydrographs. It used the same V9 parameter file
+(SHA-256 `3ebbaa76e393c65c661a4cb250a8278c51ccf328328e4ce5f487297b085da0f7`).
+The sweep measures model evaluation only. It does not train a neural network.
