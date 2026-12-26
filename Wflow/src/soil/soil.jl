@@ -1282,6 +1282,7 @@ function update_soil_water_flow!(
         external_models::NamedTuple,
         config::Config,
         dt::Float64,
+        diagnostics::Bool = true,
     )
     (; snow, runoff, demand) = external_models
     (; temperature) = atmospheric_forcing
@@ -1320,17 +1321,22 @@ function update_soil_water_flow!(
                     (water_flux_surface[i] - v.actual_infiltration[i]) - v.infiltration_excess[i]
             end
         end
-        actual_infiltration_soil_path!(soil_model, cells)
+        # The split between compacted and uncompacted areas is output only.
+        if diagnostics
+            actual_infiltration_soil_path!(soil_model, cells)
+            for i in cells
+                v.excess_water_soil[i] = max(
+                    water_flux_surface[i] * (1.0 - p.compacted_soil_area_fraction[i]) -
+                        v.actual_infiltration_soil[i], 0.0,
+                )
+                v.excess_water_compacted_soil[i] = max(
+                    water_flux_surface[i] * p.compacted_soil_area_fraction[i] -
+                        v.actual_infiltration_compacted_soil[i], 0.0,
+                )
+            end
+        end
         unsaturated_store_depth!(soil_model, cells)
         for i in cells
-            v.excess_water_soil[i] = max(
-                water_flux_surface[i] * (1.0 - p.compacted_soil_area_fraction[i]) -
-                    v.actual_infiltration_soil[i], 0.0,
-            )
-            v.excess_water_compacted_soil[i] = max(
-                water_flux_surface[i] * p.compacted_soil_area_fraction[i] -
-                    v.actual_infiltration_compacted_soil[i], 0.0,
-            )
             v.unsaturated_store_capacity[i] =
                 p.soil_water_capacity[i] - v.saturated_water_depth[i] - v.unsaturated_store_depth[i]
         end
@@ -1436,6 +1442,7 @@ function update_soil_water_storage!(
         soil_model::SbmSoilModel,
         external_models::NamedTuple,
         dt::Float64,
+        diagnostics::Bool = true,
     )
     (; runoff, demand, subsurface_flow) = external_models
     (; runoff_land, actual_open_water_evaporation_land) = runoff.variables
@@ -1457,6 +1464,25 @@ function update_soil_water_storage!(
                 runoff_land[i] +
                 v.infiltration_excess[i],
         )
+
+        saturated_water_depth =
+            (p.soil_thickness[i] - v.water_table_depth[i]) * (p.theta_s[i] - p.theta_r[i])
+        drainable_water_depth =
+            (p.soil_thickness[i] - v.water_table_depth[i]) *
+            lower_bound_drainable_porosity(p.theta_s[i], p.theta_fc[i])
+        unsaturated_store_capacity =
+            p.soil_water_capacity[i] - saturated_water_depth - unsaturated_store_depth
+
+        # update the outputs and states
+        v.unsaturated_store_capacity[i] = unsaturated_store_capacity
+        v.unsaturated_store_depth[i] = unsaturated_store_depth
+        v.saturated_water_depth[i] = saturated_water_depth
+        v.drainable_water_depth[i] = drainable_water_depth
+        v.exfiltration_saturated_water[i] = exfiltration_saturated_water[i]
+        v.runoff[i] = sbm_runoff
+        v.total_soil_water_storage[i] = saturated_water_depth + unsaturated_store_depth
+        # Discharge-only replay needs moisture diagnostics only on the last day.
+        diagnostics || return nothing
 
         # volumetric water content per soil layer and root zone
         volumetric_water_content = v.volumetric_water_content[i]
@@ -1502,28 +1528,12 @@ function update_soil_water_storage!(
             root_zone_storage / rooting_depth[i] + p.theta_r[i]
         relative_volumetric_water_content_root_zone =
             from_SI(volumetric_water_content_root_zone / p.theta_s[i], PERCENTAGE)
-        saturated_water_depth =
-            (p.soil_thickness[i] - v.water_table_depth[i]) * (p.theta_s[i] - p.theta_r[i])
-        drainable_water_depth =
-            (p.soil_thickness[i] - v.water_table_depth[i]) *
-            lower_bound_drainable_porosity(p.theta_s[i], p.theta_fc[i])
-        unsaturated_store_capacity =
-            p.soil_water_capacity[i] - saturated_water_depth - unsaturated_store_depth
-
-        # update the outputs and states
-        v.unsaturated_store_capacity[i] = unsaturated_store_capacity
-        v.unsaturated_store_depth[i] = unsaturated_store_depth
-        v.saturated_water_depth[i] = saturated_water_depth
-        v.drainable_water_depth[i] = drainable_water_depth
-        v.exfiltration_saturated_water[i] = exfiltration_saturated_water[i]
-        v.runoff[i] = sbm_runoff
         v.volumetric_water_content[i] = volumetric_water_content
         v.relative_volumetric_water_content[i] = relative_volumetric_water_content
         v.root_zone_storage[i] = root_zone_storage
         v.volumetric_water_content_root_zone[i] = volumetric_water_content_root_zone
         v.relative_volumetric_water_content_root_zone[i] =
             relative_volumetric_water_content_root_zone
-        v.total_soil_water_storage[i] = saturated_water_depth + unsaturated_store_depth
     end
     # update runoff and net_runoff (the runoff rate depends on the presence of paddy fields
     # and the h_max parameter of a paddy field)

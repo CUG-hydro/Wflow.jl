@@ -114,6 +114,7 @@ function update_land_hydrology_model!(
         dt::Float64,
         cache = nothing,
         time = nothing,
+        diagnostics::Bool = true,
     )
     (; parameters) = domain.land
     (;
@@ -159,7 +160,9 @@ function update_land_hydrology_model!(
         dt,
     )
 
-    update_soil_water_flow!(soil, atmospheric_forcing, (; snow, runoff, demand), config, dt)
+    update_soil_water_flow!(
+        soil, atmospheric_forcing, (; snow, runoff, demand), config, dt, diagnostics,
+    )
     @. soil.variables.actual_evapotranspiration += interception.variables.interception_rate
 
     # Update land surface temperature if enabled

@@ -25,7 +25,7 @@ function stage_event!(times, flows, event, site, multiplier)
             Wflow.storage_prev!(model, mass_balance)
         end
         times[3] += @elapsed Wflow.update_land_hydrology_model!(
-            land, routing, domain, config, clock.dt, cache, clock.time,
+            land, routing, domain, config, clock.dt, cache, clock.time, step == length(inputs),
         )
         times[4] += @elapsed begin
             Wflow.update_river_storage_stage!(boundary_conditions.river, river_flow)
@@ -34,7 +34,7 @@ function stage_event!(times, flows, event, site, multiplier)
             Wflow.update_subsurface_flow_model!(subsurface_flow, soil, domain, clock.dt)
         end
         times[5] += @elapsed Wflow.update_soil_water_storage!(
-            soil, (; runoff, demand, subsurface_flow), clock.dt,
+            soil, (; runoff, demand, subsurface_flow), clock.dt, step == length(inputs),
         )
         times[6] += @elapsed begin
             Wflow.update_lateral_inflow!(
@@ -53,7 +53,7 @@ function stage_event!(times, flows, event, site, multiplier)
             Wflow.update_river_flow_model!(river_flow, domain, clock)
         end
         times[8] += @elapsed begin
-            Wflow.update_total_water_storage!(model)
+            step == length(inputs) && Wflow.update_total_water_storage!(model)
             Wflow.compute_mass_balance!(model, mass_balance)
             flows[step] = river_flow.variables.q_average[site]
         end

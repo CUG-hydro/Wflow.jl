@@ -101,6 +101,8 @@ Write mean river discharge [m³/s] to a steps × sites matrix. Each call
 restores the same initial states. Scale horizontal conductivity and the
 associated flow limit by a positive scalar or one multiplier per land cell.
 Incoming discharge is held fixed as part of the event checkpoint.
+The infiltration split, layer and root-zone moisture diagnostics and total storage are computed
+at the end of the window. Use ordinary time stepping for daily diagnostic output.
 """
 function run_event!(
         flows::AbstractMatrix{Float64}, event::SbmEvent, river_indices::AbstractVector{Int},
@@ -125,7 +127,7 @@ function run_event!(
         advance!(model.clock)
         foreach(copyto!, targets, data)
         storage_prev!(model, model.mass_balance)
-        update_model!(model, cache)
+        update_model!(model, cache, step == length(inputs))
         compute_mass_balance!(model, model.mass_balance)
         for (site, index) in enumerate(river_indices)
             flows[step, site] = q[index]

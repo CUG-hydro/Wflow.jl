@@ -16,7 +16,14 @@
                 Wflow.run_timestep!(model; write_model_output = false)
                 expected[step, :] .= model.routing.river_flow.variables.q_average[sites]
             end
-            storage = copy(model.land.soil.variables.total_storage)
+            diagnostics = (
+                :actual_infiltration_soil, :actual_infiltration_compacted_soil,
+                :excess_water_soil, :excess_water_compacted_soil,
+                :total_storage, :volumetric_water_content, :relative_volumetric_water_content,
+                :root_zone_storage, :volumetric_water_content_root_zone,
+                :relative_volumetric_water_content_root_zone,
+            )
+            reference = map(field -> copy(getproperty(model.land.soil.variables, field)), diagnostics)
             flows = similar(expected)
             @test_throws DimensionMismatch Wflow.run_event!(flows, event, sites, [1.0])
             @test_throws ArgumentError Wflow.run_event!(flows, event, sites, -0.5)
@@ -24,7 +31,9 @@
             @test ssf.parameters.kh_profile.kh_0 == 1.25 .* initial_kh
             Wflow.run_event!(flows, event, sites)
             @test isequal(flows, expected)
-            @test isequal(model.land.soil.variables.total_storage, storage)
+            for (field, values) in zip(diagnostics, reference)
+                @test isequal(getproperty(model.land.soil.variables, field), values)
+            end
             @test ssf.parameters.kh_profile.kh_0 == initial_kh
             Wflow.reset_event!(event)
             @test model.clock.time == initial

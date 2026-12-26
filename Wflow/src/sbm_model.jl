@@ -61,6 +61,7 @@ end
 function update_model!(
         model::AbstractModel{<:SbmModel},
         cache::Union{Nothing, CanopySnowCache} = nothing,
+        diagnostics::Bool = true,
     )
     (; routing, land, domain, clock, config) = model
     (; soil, runoff, demand) = land
@@ -68,7 +69,9 @@ function update_model!(
     (; subsurface_flow) = routing
     (; boundary_conditions) = routing.subsurface_flow
 
-    update_land_hydrology_model!(land, routing, domain, config, clock.dt, cache, clock.time)
+    update_land_hydrology_model!(
+        land, routing, domain, config, clock.dt, cache, clock.time, diagnostics,
+    )
 
     # set river stage and storage (subsurface flow boundary)
     update_river_storage_stage!(boundary_conditions.river, routing.river_flow)
@@ -84,10 +87,10 @@ function update_model!(
     kh_layered_profile!(land.soil, routing.subsurface_flow, kv_profile)
     update_subsurface_flow_model!(routing.subsurface_flow, land.soil, domain, clock.dt)
     # update SBM soil model (runoff, unsaturated_layer_depth and saturated_water_depth)
-    update_soil_water_storage!(soil, (; runoff, demand, subsurface_flow), clock.dt)
+    update_soil_water_storage!(soil, (; runoff, demand, subsurface_flow), clock.dt, diagnostics)
 
     surface_routing!(model)
-    update_total_water_storage!(model)
+    diagnostics && update_total_water_storage!(model)
     return nothing
 end
 
