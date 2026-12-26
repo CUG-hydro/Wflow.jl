@@ -102,7 +102,7 @@ WAVE_TARGET uint32_t wave_batch(double *data, int n, double dt) {
 // constant to keep the inner loops unrolled.
 WAVE_TARGET static inline __attribute__((always_inline)) uint32_t
 chain_groups(double *data, int n, double dt, int steps, int groups) {
-    Vec q[4], up[4], a[4], d[4], lat[4], u[4], c[4], area[4];
+    Vec q[4], up[4], a[4], d[4], lat[4], u[4], c[4], area[4], limit[4];
     __mmask8 lanes[4], allowed[4], active[4], pending[4];
     const Vec zero = splat(0.0), one = splat(1.0), time = splat(dt);
     uint32_t fallback = 0;
@@ -118,6 +118,13 @@ chain_groups(double *data, int n, double dt, int steps, int groups) {
         d[g] = _mm512_maskz_div_pd(gt(dx, zero), time, dx);
         allowed[g] = lanes[g] & gt(d[g], splat(1e-50)) & gt(splat(1e50), d[g])
             & gt(a[g], splat(1e-50)) & gt(splat(1e50), a[g]) & gt(time, zero);
+        // Seed compares powers in L(x) = exponent + fractional mantissa.
+        // For normal x, 0 <= log2(x) - L(x) < 0.087. At c < 0.75*a*(a/d)^1.5
+        // the log2 gap log2((c/d)^0.2 / (c/a)^(1/3)) exceeds 0.055,
+        // comfortably above 0.087/5 and floating-point rounding errors.
+        // The cube-root seed therefore wins exactly throughout this range.
+        Vec r = _mm512_maskz_div_pd(allowed[g], a[g], d[g]);
+        limit[g] = splat(0.75) * a[g] * r * _mm512_sqrt_pd(r);
     }
     for (int k = 0; k < steps; ++k) {
         int any = 0;
@@ -134,9 +141,12 @@ chain_groups(double *data, int n, double dt, int steps, int groups) {
         if (any) {
             for (int g = 0; g < groups; ++g) {
                 if (!active[g]) continue;
-                u[g] = _mm512_min_pd(
-                    seed(_mm512_mask_div_pd(one, active[g], c[g], d[g]), 0.2),
-                    seed(_mm512_mask_div_pd(one, active[g], c[g], a[g]), 1.0 / 3.0));
+                Vec v = seed(_mm512_mask_div_pd(one, active[g], c[g], a[g]), 1.0 / 3.0);
+                if (active[g] & ge(c[g], limit[g])) {
+                    Vec w = seed(_mm512_mask_div_pd(one, active[g], c[g], d[g]), 0.2);
+                    v = _mm512_min_pd(w, v);
+                }
+                u[g] = v;
             }
             for (int j = 0; j < 5 && any; ++j) {
                 any = 0;
@@ -185,9 +195,60 @@ WAVE_TARGET static inline int all_zero(const double *data, int columns) {
     return !_mm512_test_epi64_mask(raw, raw);
 }
 
+// A single outlet has no other lanes to amortize the cost of a vector divide.
+// Preserve the SIMD seed, expression order, convergence test and retry mask.
+static inline double scalar_seed(double x, double power) {
+    const int64_t bias = INT64_C(0x3ff0000000000000);
+    int64_t bits;
+    memcpy(&bits, &x, sizeof bits);
+    bits = bias + (int64_t)((double)(bits - bias) * power);
+    memcpy(&x, &bits, sizeof bits);
+    return x;
+}
+
+static inline uint32_t chain_one(double *data, double dt, int steps) {
+    double q = data[32], up = data[160], area;
+    const double lat = data[64], a = data[96], dx = data[128];
+    const double d = dx > 0.0 ? dt / dx : 0.0;
+    const int allowed = d > 1e-50 && d < 1e50 && a > 1e-50 && a < 1e50 && dt > 0.0;
+    uint32_t fallback = 0;
+    for (int k = 0; k < steps; ++k) {
+        const double in = data[32*(8+k)], prev = q, root = up;
+        q = area = up = 0.0;
+        if (!(in >= 0.0 && prev >= 0.0)) {
+            fallback = 1;
+        } else if (in + prev + lat != 0.0) {
+            const double c = d * in + a * root * root * root + dt * lat;
+            if (allowed && c > 1e-12 && c < 1e40) {
+                const double y = scalar_seed(c / d, 0.2), z = scalar_seed(c / a, 1.0 / 3.0);
+                double x = y < z ? y : z;
+                for (int j = 0; j < 5; ++j) {
+                    double x3 = x * x * x, flow = x3 * x * x;
+                    double p = d * flow, t = a * x3, f = p + t - c;
+                    if (flow >= 1e-30 && __builtin_fabs(f) <= 8.0 * DBL_EPSILON * c) {
+                        q = flow;
+                        area = t;
+                        up = x;
+                        break;
+                    }
+                    double h = 5.0 * p + 3.0 * t;
+                    double den = h * h - f * (10.0 * p + 3.0 * t);
+                    x *= 1.0 - f * h / den;
+                }
+            }
+            if (q == 0.0) fallback = 1;
+        }
+        data[32*(8+steps+k)] = q;
+    }
+    data[192] = q;
+    data[224] = area;
+    return fallback;
+}
+
 WAVE_TARGET uint32_t wave_chain(double *data, int n, double dt, int steps) {
     if (steps < 2 || steps > 64 || n < 1 || n > 32) return UINT32_MAX;
-    if (n <= 8) return solve(data, n, dt, steps);
+    if (n == 1) return chain_one(data, dt, steps);
+    if (n <= 8) return chain_groups(data, n, dt, steps, 1);
     if (n <= 16) return chain_groups(data, n, dt, steps, 2);
     if (n <= 24) return chain_groups(data, n, dt, steps, 3);
     if (n == 32 && all_zero(data + 32, 2) && all_zero(data + 256, steps)) {

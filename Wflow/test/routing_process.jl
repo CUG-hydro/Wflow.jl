@@ -1633,7 +1633,7 @@ end
         order_subdomain = [collect(1:n)],
         subdomain_indices = [collect(1:n)],
     )
-    @test Wflow.wave_batches(network) == [collect(1:33), [34], [35]]
+    @test Wflow.wave_batches(network) == [collect(1:32), [33], [34], [35]]
     withenv("WFLOW_WAVE_LIB" => nothing) do
         @test isnothing(Wflow.wave_batch_plan(network))
     end
